@@ -17,6 +17,7 @@ public sealed class ToolkitService
     JsonElement? update;
     public string Version => release.GetProperty("version").GetString()!;
     public JsonElement? Update => update;
+    public UpdatePolicy Policy {get;}
     public Action<string> Log = _ => {};
     public Action<string> Report = _ => {};
     public Action<double?> Progress = _ => {};
@@ -25,8 +26,9 @@ public sealed class ToolkitService
     public TimeSpan DownloadIdleTimeout {get;set;}=TimeSpan.FromSeconds(45);
     readonly string cancelId = Guid.NewGuid().ToString("N");
     public string CancelFile => Path.Combine(root, "cancel-" + cancelId + ".request");
-    public ToolkitService(string root, HttpClient? client = null) {
+    public ToolkitService(string root, HttpClient? client = null, UpdatePolicy? policy = null) {
         Root = root;
+        Policy=policy??UpdatePolicy.Embedded();Policy.Validate();
         http = client ?? new HttpClient { Timeout = TimeSpan.FromMinutes(20) };
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("CadToolkitSetup.release.json")!;
         release = JsonDocument.Parse(stream).RootElement.Clone();
@@ -35,7 +37,7 @@ public sealed class ToolkitService
     public void RequestStop() { Directory.CreateDirectory(root); File.WriteAllText(CancelFile, "stop"); }
     public async Task Download(string url, string file, string expected)
     {
-        if (!url.StartsWith("https://github.com/allen2123231/cad-toolkit/releases/download/", StringComparison.Ordinal))
+        if (!Policy.AllowsAsset(url))
             throw new InvalidDataException("下載網址不是 MCP Toolkit 發布來源。");
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         var temp = file + "." + Guid.NewGuid().ToString("N") + ".part";
@@ -75,13 +77,65 @@ public sealed class ToolkitService
         return Convert.ToHexString(await SHA256.HashDataAsync(stream)).ToLowerInvariant();
     }
 
+    static bool RealDirectory(DirectoryInfo directory) =>
+        directory.Exists && (directory.Attributes & FileAttributes.ReparsePoint) == 0;
+
+    // The extracted payload is what the installer and desktop consume. Keep
+    // it for offline repair and only retire the redundant ZIP beside it.
+    public static long TrimExtractedDownloadArchives(string root)
+    {
+        var downloads = new DirectoryInfo(Path.Combine(root, "downloads"));
+        if (!RealDirectory(new DirectoryInfo(root)) || !RealDirectory(downloads)) return 0;
+        long bytes = 0;
+        foreach (var cache in downloads.EnumerateDirectories())
+        {
+            try
+            {
+                if (!RealDirectory(cache)) continue;
+                var payload = new DirectoryInfo(Path.Combine(cache.FullName, "payload"));
+                if (!RealDirectory(payload)) continue;
+                var marker = new FileInfo(Path.Combine(payload.FullName, "extraction.complete"));
+                var archive = new FileInfo(Path.Combine(cache.FullName, "payload.zip"));
+                if (!marker.Exists || !archive.Exists || (marker.Attributes & FileAttributes.ReparsePoint) != 0
+                    || (archive.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                string hash = File.ReadAllText(marker.FullName).Trim();
+                if (!Regex.IsMatch(hash, @"\A[0-9a-fA-F]{64}\z")
+                    || !Regex.IsMatch(cache.Name, @"\A\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?-[0-9a-fA-F]{12}\z")
+                    || !cache.Name.EndsWith("-" + hash[..12], StringComparison.OrdinalIgnoreCase)
+                    || !File.Exists(Path.Combine(payload.FullName, "bundle.json"))
+                    || !File.Exists(Path.Combine(payload.FullName, "runtime", "python.exe"))) continue;
+                long length = archive.Length;
+                archive.Delete();
+                bytes += length;
+            }
+            catch (IOException) { } // An archive still in use can be checked on the next install.
+            catch (UnauthorizedAccessException) { }
+        }
+        return bytes;
+    }
+
     public async Task<string> Payload()
     {
         string version = release.GetProperty("version").GetString()!;
         var spec = release.GetProperty("payload"); string hash = spec.GetProperty("sha256").GetString()!;
         var baseDir = Path.Combine(root, "downloads", version + "-" + hash[..12]);
         var destination = Path.Combine(baseDir, "payload");
-        if (File.Exists(Path.Combine(destination, "extraction.complete"))) return destination;
+        foreach (string directory in new[] { Path.Combine(root, "downloads"), baseDir, destination })
+        {
+            var info = new DirectoryInfo(directory);
+            if (info.Exists && !RealDirectory(info)) throw new IOException("下載快取資料夾不能是連結。");
+        }
+        string completion = Path.Combine(destination, "extraction.complete");
+        bool ValidExtraction()
+        {
+            try { return string.Equals(File.ReadAllText(completion).Trim(), hash, StringComparison.OrdinalIgnoreCase); }
+            catch (IOException) { return false; }
+        }
+        if (ValidExtraction())
+        {
+            TrimDownloadArchives();
+            return destination;
+        }
         Directory.CreateDirectory(baseDir);
         var archive = Path.Combine(baseDir, "payload.zip");
         var adjacent = Path.Combine(AppContext.BaseDirectory, "cad-toolkit-payload.zip");
@@ -107,11 +161,25 @@ public sealed class ToolkitService
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!); Token.ThrowIfCancellationRequested(); entry.ExtractToFile(path, true);
             }
             File.WriteAllText(Path.Combine(staging, "extraction.complete"), hash);
+            if (ValidExtraction()) return;
             if (Directory.Exists(destination)) Directory.Delete(destination, true);
             Directory.Move(staging, destination);
         }); }
+        catch (IOException) when (ValidExtraction()) { } // Another install already published this payload.
         finally { if (Directory.Exists(staging) && Path.GetFullPath(staging).StartsWith(Path.GetFullPath(baseDir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) Directory.Delete(staging, true); }
+        TrimDownloadArchives();
         return destination;
+    }
+
+    void TrimDownloadArchives()
+    {
+        try
+        {
+            long bytes = TrimExtractedDownloadArchives(root);
+            if (bytes > 0) Log($"已清除重複下載封包，回收 {bytes / 1048576.0:F1} MB。");
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     public async Task<List<JsonElement>> Engine(string action, string[] components, bool active = false, string? rhinoExe = null)
@@ -192,13 +260,16 @@ public sealed class ToolkitService
         if(state.TryGetProperty("candidate",out var candidate)&&candidate.ValueKind==JsonValueKind.Object)paths.Add(ExperienceState.Text(candidate,"path"));
         return paths.Select(p=>Path.Combine(p,"payload")).FirstOrDefault(p=>File.Exists(Path.Combine(p,"runtime/python.exe")))??throw new InvalidOperationException("找不到已安裝環境，請使用同版本安裝程式修復後再解除安裝。");
     }
-    public async Task CheckUpdate(bool? includeBeta=null)
+    public Task CheckUpdate(bool? includeBeta=null)=>CheckUpdate((includeBeta??Version.Contains('-'))?"beta":"stable");
+    public async Task CheckUpdate(string channel)
     {
+        update=null;
         string current = release.GetProperty("version").GetString()!;
-        using var data = JsonDocument.Parse(await http.GetStringAsync("https://api.github.com/repos/allen2123231/cad-toolkit/releases?per_page=30", Token));
+        using var data = JsonDocument.Parse(await http.GetStringAsync(Policy.ReleasesUrl, Token));
         var candidates = data.RootElement.EnumerateArray().Where(r => !r.GetProperty("draft").GetBoolean()
-            && ((includeBeta??current.Contains('-')) || !r.GetProperty("prerelease").GetBoolean())).ToList();
+            && (channel!="stable" || !r.GetProperty("prerelease").GetBoolean())).ToList();
         candidates = candidates.Where(r => Regex.IsMatch(r.GetProperty("tag_name").GetString()!, @"^v\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?$")).ToList();
+        candidates=candidates.Where(r=>UpdatePolicy.Includes(channel,r.GetProperty("tag_name").GetString()![1..])).ToList();
         candidates.Sort((a, b) => CompareVersions(b.GetProperty("tag_name").GetString()!, a.GetProperty("tag_name").GetString()!));
         if (candidates.Count == 0 || CompareVersions(candidates[0].GetProperty("tag_name").GetString()!, current) <= 0)
         { update = null; Log("目前已是此通道最新版本。"); return; }
@@ -206,13 +277,21 @@ public sealed class ToolkitService
         var asset = latest.GetProperty("assets").EnumerateArray().FirstOrDefault(a => a.GetProperty("name").GetString() == "release-manifest.json");
         if (asset.ValueKind == JsonValueKind.Undefined) throw new InvalidDataException("新版尚未提供完整安裝清單。");
         string manifestUrl = asset.GetProperty("browser_download_url").GetString()!;
-        if (!manifestUrl.StartsWith("https://github.com/allen2123231/cad-toolkit/releases/download/")) throw new InvalidDataException("發布來源不符");
-        using var descriptor = JsonDocument.Parse(await http.GetStringAsync(manifestUrl, Token));
+        string selectedVersion=latest.GetProperty("tag_name").GetString()![1..];
+        if (!Policy.AllowsAsset(manifestUrl,selectedVersion)) throw new InvalidDataException("發布來源不符");
+        var signatureAsset=latest.GetProperty("assets").EnumerateArray().FirstOrDefault(a=>a.GetProperty("name").GetString()=="release-manifest.sig");
+        if(signatureAsset.ValueKind==JsonValueKind.Undefined)throw new InvalidDataException("新版尚未提供簽署的更新清單。");
+        string signatureUrl=signatureAsset.GetProperty("browser_download_url").GetString()!;
+        if(!Policy.AllowsAsset(signatureUrl,selectedVersion))throw new InvalidDataException("簽章來源不符。");
+        byte[] manifestBytes=await http.GetByteArrayAsync(manifestUrl,Token);
+        Policy.VerifyManifest(manifestBytes,await http.GetByteArrayAsync(signatureUrl,Token));
+        using var descriptor = JsonDocument.Parse(manifestBytes);
         if ("v" + descriptor.RootElement.GetProperty("version").GetString() != latest.GetProperty("tag_name").GetString()) throw new InvalidDataException("版本清單不一致");
+        if(descriptor.RootElement.GetProperty("channel").GetString()!=UpdatePolicy.ChannelFor(selectedVersion))throw new InvalidDataException("版本頻道不一致。");
         var value=System.Text.Json.Nodes.JsonNode.Parse(descriptor.RootElement.GetRawText())!.AsObject();
         foreach(string kind in new[]{"setup","payload"}){
             var spec=descriptor.RootElement.GetProperty(kind);
-            if(!Regex.IsMatch(spec.GetProperty("sha256").GetString()??"","^[a-fA-F0-9]{64}$")||!spec.GetProperty("url").GetString()!.StartsWith("https://github.com/allen2123231/cad-toolkit/releases/download/v"+descriptor.RootElement.GetProperty("version").GetString()+"/",StringComparison.Ordinal))throw new InvalidDataException("新版安裝清單不完整或來源不符。");
+            if(!Regex.IsMatch(spec.GetProperty("sha256").GetString()??"","^[a-fA-F0-9]{64}$")||!Policy.AllowsAsset(spec.GetProperty("url").GetString()!,selectedVersion))throw new InvalidDataException("新版安裝清單不完整或來源不符。");
         }
         value["notes"]=latest.TryGetProperty("body",out var notes)?notes.GetString():"";
         value["release_url"]=latest.GetProperty("html_url").GetString();value["beta"]=latest.GetProperty("prerelease").GetBoolean();

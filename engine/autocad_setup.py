@@ -32,6 +32,9 @@ def install_bundle(target, appdata=None):
     # Only this owned bundle is touched. Never changes SECURELOAD/TRUSTEDPATHS.
     for file in source.glob("*.lsp"):
         shutil.copy2(file, contents / file.name)
+    input_lock = source / "McpToolkit.AutoCAD.InputLock.dll"
+    if input_lock.is_file():
+        shutil.copy2(input_lock, contents / input_lock.name)
     release=read_json(target/'ready.json').get('version','0.0.0')
     match=re.fullmatch(r'(\d+\.\d+\.\d+)(?:-[A-Za-z]+\.(\d+))?',release)
     version=match.group(1)+'.'+(match.group(2) or '0') if match else release.split('-')[0]
@@ -45,6 +48,11 @@ def install_bundle(target, appdata=None):
     # Default load reasons, with PerDocument, are the documented LISP bundle behavior.
     ET.SubElement(components, "ComponentEntry", AppName="McpToolkitBridge", AppDescription="MCP Toolkit bridge",
                   ModuleName="./Contents/mcp_dispatch.lsp", PerDocument="True")
+    if input_lock.is_file():
+        native = ET.SubElement(package, "Components")
+        ET.SubElement(native, "RuntimeRequirements", OS="Win64", Platform="AutoCAD", SeriesMin="R25.1", SeriesMax="R26.0")
+        ET.SubElement(native, "ComponentEntry", AppName="McpToolkitInputLock", AppDescription="MCP Toolkit native write input lock",
+                      ModuleName="./Contents/" + input_lock.name, LoadOnAutoCADStartup="True")
     xml = bundle / "PackageContents.xml"
     temp = xml.with_suffix(".xml.tmp")
     ET.ElementTree(package).write(temp, encoding="utf-8", xml_declaration=True)

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import contextlib
 import history
 from rhino_instances import collect
 from window_store import Store, window_lock
@@ -22,6 +23,32 @@ from cad_products import EXECUTABLES
 NAMES = {"rhino": "Rhino", "autocad": "AutoCAD", "inventor": "Inventor"}
 PROCESSES = {"rhino": "Rhino.exe", "autocad": "acad.exe", "inventor": "Inventor.exe"}
 PACKAGES = {"rhino": "rhinomcp", "autocad": "autocad-mcp", "inventor": "inventor-mcp-server"}
+_workers = None
+_versions = {}
+_clients = {}
+
+
+def close_workers():
+    for worker in list((_workers or {}).values()):
+        worker.close()
+    for client in list(_clients.values()):
+        client.close()
+    _clients.clear()
+
+
+def diagnostic_worker(key, command, env=None, cwd=None):
+    from status_worker import Worker
+    signature = json.dumps([command, env, cwd], sort_keys=True)
+    previous = _workers.get(key)
+    # Source/environment changes invalidate both the process and its caches.
+    if previous is not None and getattr(previous, "signature", None) != signature:
+        previous.close()
+        previous = None
+    if previous is None:
+        previous = Worker(command, env, cwd)
+        previous.signature = signature
+        _workers[key] = previous
+    return previous
 
 
 def load(path, default=None):
@@ -32,6 +59,39 @@ def load(path, default=None):
 
 
 def running_processes():
+    if os.name == "nt":
+        # Toolhelp reads the live process table without launching tasklist.exe.
+        import ctypes
+        from ctypes import wintypes as W
+        class Entry(ctypes.Structure):
+            _fields_ = [("dwSize", W.DWORD), ("cntUsage", W.DWORD), ("th32ProcessID", W.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", W.DWORD),
+                        ("cntThreads", W.DWORD), ("th32ParentProcessID", W.DWORD),
+                        ("pcPriClassBase", W.LONG), ("dwFlags", W.DWORD), ("szExeFile", W.WCHAR * 260)]
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
+        kernel.CreateToolhelp32Snapshot.restype = W.HANDLE
+        kernel.Process32FirstW.argtypes = [W.HANDLE, ctypes.POINTER(Entry)]
+        kernel.Process32NextW.argtypes = [W.HANDLE, ctypes.POINTER(Entry)]
+        kernel.CloseHandle.argtypes = [W.HANDLE]
+        handle = kernel.CreateToolhelp32Snapshot(2, 0)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        result = {kind: [] for kind in NAMES}
+        try:
+            entry = Entry(); entry.dwSize = ctypes.sizeof(entry)
+            found = kernel.Process32FirstW(handle, ctypes.byref(entry))
+            while found:
+                for kind in NAMES:
+                    if entry.szExeFile.casefold() in {name.casefold() for name in EXECUTABLES[kind]}:
+                        result[kind].append(int(entry.th32ProcessID))
+                found = kernel.Process32NextW(handle, ctypes.byref(entry))
+            error = ctypes.get_last_error()
+            if error != 18:  # ERROR_NO_MORE_FILES
+                raise ctypes.WinError(error)
+            return result
+        finally:
+            kernel.CloseHandle(handle)
     import csv
     flags = 0x08000000 if os.name == "nt" else 0
     result = subprocess.run(["tasklist.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True,
@@ -81,10 +141,47 @@ def discover(root, config):
 def version(source, kind):
     # Query distribution metadata, not MCP SDK serverInfo.version.
     env = {**os.environ, **source.get("env", {}), "PYTHONUTF8": "1"}
+    executable = Path(source["python"])
+    # venv packages are immutable per Toolkit version. A changed executable or
+    # site-packages directory invalidates metadata, never live CAD health.
+    site = executable.parent.parent / "Lib/site-packages"
+    stamp = (executable.stat().st_mtime_ns, site.stat().st_mtime_ns if site.exists() else 0)
+    key = (str(executable), kind, stamp)
+    if _workers is not None and key in _versions:
+        return _versions[key]
     value = subprocess.run([source["python"], "-c", "import importlib.metadata as m; print(m.version(" + repr(PACKAGES[kind]) + "))"],
                            cwd=source.get("cwd"), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            creationflags=0x08000000 if os.name == "nt" else 0, timeout=6)
-    return value.stdout.strip() if value.returncode == 0 else None
+    result = value.stdout.strip() if value.returncode == 0 else None
+    if _workers is not None and result:
+        if len(_versions) > 30:
+            _versions.clear()
+        _versions[key] = result
+    return result
+
+
+@contextlib.contextmanager
+def health_client(source, kind, env):
+    key = json.dumps([source["command"], source.get("cwd"), env], sort_keys=True)
+    client = _clients.get(kind) if _workers is not None else None
+    if client is not None and getattr(client, "status_key", None) != key:
+        client.close(); client = None; _clients.pop(kind, None)
+    try:
+        if client is None:
+            client = Client(source["command"], env, cwd=source.get("cwd"), timeout=3)
+            client.status_key = key
+            client.initialize()
+            if _workers is not None:
+                _clients[kind] = client
+        yield client
+    except Exception:
+        if client is not None:
+            client.close()
+        _clients.pop(kind, None)
+        raise
+    finally:
+        if _workers is None and client is not None:
+            client.close()
 
 
 def probe(source, kind, root, port=None):
@@ -92,8 +189,7 @@ def probe(source, kind, root, port=None):
            "AUTOCAD_MCP_AUTOLOAD": "1" if source.get("managed") else "0", "AUTOCAD_MCP_IPC_TIMEOUT": "6"}
     if port:
         env["RHINO_MCP_PORT"] = str(port)
-    with Client(source["command"], env, cwd=source.get("cwd"), timeout=3) as client:
-        client.initialize()
+    with health_client(source, kind, env) as client:
         if kind == "rhino":
             caps = client.call("describe_capabilities")
             if caps.get("plugin_matches_server") is not True:
@@ -114,6 +210,9 @@ def probe(source, kind, root, port=None):
 
 def native(source, kind):
     env = {**os.environ, **source.get("env", {}), "PYTHONUTF8": "1"}
+    if _workers is not None:
+        command = [source["python"], str(Path(__file__).with_name("native_status.py")), kind, "--worker"]
+        return diagnostic_worker("native:" + kind, command, env).request({}, timeout=7)
     value = subprocess.run([source["python"], str(Path(__file__).with_name("native_status.py")), kind],
                            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=7,
                            creationflags=0x08000000 if os.name == "nt" else 0)
@@ -150,14 +249,14 @@ def window_identity(window):
 
 def visible_status(info, frames, pids):
     """Fail closed when a successful probe no longer has its verified frame."""
-    if info.get("code") != "READY": return info
+    if info.get("code") not in ("READY", "BRIDGE_OBSERVED"): return info
     current = [window_identity(w) for w in frames if w["kind"]==info["id"] and w["pid"] in pids and w.get("visible",True)]
     if not any(w in current for w in info.get("verified_windows",[])):
         info.update(code="BACKGROUND_ONLY" if pids else "CAD_NOT_RUNNING",document=None,verified_windows=[])
     return info
 
 
-def row(kind, source, pids, root, manifest, choices, frames=None):
+def row(kind, source, pids, root, manifest, choices, frames=None, background=False):
     info = {"id": kind, "name": NAMES[kind], "code": "NOT_INSTALLED", "installed": False,
             "managed": source.get("managed", False), "enabled": source.get("enabled", False), "pending": source.get("pending", False), "pids": pids,
             "document": None, "endpoint": "TCP · 等待 Rhino" if kind == "rhino" else "檔案 IPC · 無網路端口" if kind == "autocad" else "COM · 無網路端口",
@@ -175,7 +274,8 @@ def row(kind, source, pids, root, manifest, choices, frames=None):
             info["update"] = "compatible" if info["version"] == info["expected_version"] else "available" if from_version < to_version else "different"
         if kind=='autocad':
             from autocad_channel import local_channel
-            recovery=local_channel(root).state()
+            channel=local_channel(root)
+            recovery=channel.state()
             if recovery.get('recovery'):
                 info.update(code='RECOVERY_REQUIRED',recovery=recovery,
                             read_available=recovery.get('read_available',False),write_available=False,
@@ -218,6 +318,23 @@ def row(kind, source, pids, root, manifest, choices, frames=None):
             if len(pids) != 1:
                 info["code"] = "SELECT_TARGET"
                 return info
+            if kind == "autocad" and background:
+                # Scheduled checks never submit CAD commands, even for older bridges.
+                frame, app, error = channel.target()
+                if error not in (None, "CAD_BUSY") or not frame or not app:
+                    info.update(code="BRIDGE_NOT_CONNECTED",
+                                message="尚無可驗證的原生橋接狀態。可按「重新檢查」驗證連線。")
+                    return info
+                matched = [w for w in visible if window_identity(w) == window_identity(frame)]
+                if not matched:
+                    info.update(code="TARGET_MISMATCH")
+                    return info
+                info.update(verified_windows=[window_identity(w) for w in matched],
+                            cad_version=app.get("version"), hwnd=app["hwnd"],
+                            code="BUSY" if error else "NOT_ENABLED" if not source.get("enabled") else "BRIDGE_OBSERVED",
+                            message="請按「重新檢查」來驗證 AutoCAD 並完成啟用。" if source.get("pending")
+                            else "由 AutoCAD 原生事件回報橋接狀態。可按「重新檢查」驗證 MCP 連線。")
+                return info
             if kind=='autocad' and visible[0].get('product')=='AutoCAD LT':
                 from autocad_context import read_context
                 app=read_context(root,visible[0])
@@ -250,6 +367,15 @@ def row(kind, source, pids, root, manifest, choices, frames=None):
     return info
 
 
+def single_status(root, config, manifest, kind, background):
+    sources = discover(root, config)
+    pids = running_processes()
+    result = row(kind, sources.get(kind, {}), pids[kind], root, manifest, {}, background=background)
+    if result["code"] in ("READY", "BRIDGE_OBSERVED"):
+        result = visible_status(result, window_scan.scan(), running_processes()[kind])
+    return result
+
+
 def snapshot(root, config, manifest):
     sources = discover(root, config)
     pids = running_processes()
@@ -259,6 +385,9 @@ def snapshot(root, config, manifest):
         try:
             command = [sys.executable, str(Path(__file__).resolve()), "row", "--root", str(root), "--kind", kind]
             data = {"source": sources.get(kind, {}), "pids": pids[kind], "manifest": manifest, "choices": choices}
+            if _workers is not None:
+                command = [sys.executable, str(Path(__file__).resolve()), "row-worker", "--root", str(root), "--kind", kind]
+                return diagnostic_worker("row:" + kind, command).request(data, timeout=22)
             child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, encoding="utf-8", creationflags=0x08000000 if os.name == "nt" else 0)
             try:
@@ -288,9 +417,9 @@ def snapshot(root, config, manifest):
     return {"at": dt.datetime.now(dt.timezone.utc).isoformat(), "rows": rows, "history": history.recent(root)}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["snapshot", "row", "clear-history", "windows", "rename-window", "locate-window", "bind-window", "cancel-binding", "release-binding", "confirm-document", "clear-window-titles", "open-cad", "application-state", "prepare-autocad-recovery", "confirm-autocad-recovery"])
+    parser.add_argument("action", choices=["worker", "row-worker", "snapshot", "row", "clear-history", "windows", "rename-window", "locate-window", "bind-window", "cancel-binding", "release-binding", "confirm-document", "clear-window-titles", "open-cad", "application-state", "prepare-autocad-recovery", "confirm-autocad-recovery"])
     parser.add_argument("--root", required=True)
     parser.add_argument("--config", default=str(Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "config.toml"))
     parser.add_argument("--manifest")
@@ -304,7 +433,33 @@ def main():
     parser.add_argument("--epoch", type=int)
     parser.add_argument("--target-token")
     parser.add_argument("--wait-seconds",type=int,default=0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.action in ("worker", "row-worker"):
+        global _workers
+        from status_worker import serve
+        _workers = {}
+        def handle(request):
+            if args.action == "row-worker":
+                return row(args.kind, request["source"], request["pids"], args.root, request["manifest"], request["choices"])
+            action = request.get("action")
+            arguments = request.get("arguments", [])
+            if action == "status" and isinstance(arguments, list) and len(arguments) == 2:
+                kind, mode = arguments
+                if isinstance(kind, str) and kind in NAMES and mode in ("background", "manual"):
+                    return single_status(args.root, args.config, load(args.manifest) if args.manifest else {},
+                                         kind, mode == "background")
+            if action not in ("snapshot", "windows", "scan", "history") or arguments:
+                raise ValueError("常駐檢查程序僅接受唯讀監控要求。")
+            if action == "scan":
+                return window_scan.scan()
+            if action == "history":
+                return history.recent(args.root)
+            return main([action, "--root", args.root, "--config", args.config] + (["--manifest", args.manifest] if args.manifest else []))
+        try:
+            serve(handle)
+        finally:
+            close_workers()
+        return None
     if args.action == "row":
         data = json.load(sys.stdin)
         value = row(args.kind, data["source"], data["pids"], args.root, data["manifest"], data["choices"])
@@ -363,12 +518,14 @@ def main():
                     window_scan.refresh(args.root)
                     store.bind(args.request_id, args.window_id, args.binding_id)
         value = {"ok": True}
-    print(json.dumps(value, ensure_ascii=True))
+    return value
 
 
 if __name__ == "__main__":
     try:
-        main()
+        result = main()
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=True))
     except (ValueError, TimeoutError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=True))
         sys.exit(2)

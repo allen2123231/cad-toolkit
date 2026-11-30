@@ -13,8 +13,16 @@ sealed class HeldDownload : HttpMessageHandler {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token){await Task.Delay(Timeout.Infinite,token);throw new Exception("Unexpected download completion");}
 }
 
+sealed class MonitoringClock : TimeProvider {
+    DateTimeOffset current=DateTimeOffset.UtcNow;
+    public override DateTimeOffset GetUtcNow()=>current;
+    public void Advance(int seconds)=>current=current.AddSeconds(seconds);
+}
+
 class DesktopChecks
 {
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnableWindow(IntPtr hwnd,bool enabled);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr hwnd,int msg,IntPtr w,IntPtr l);
     static (int width,int height,int fill) NativeIconSize(Window window){
         return NativeIconSize(new System.Windows.Interop.WindowInteropHelper(window).Handle,1);
@@ -215,11 +223,126 @@ class DesktopChecks
                 Capture(view,Path.Combine(output,"update-progress-144.png"),144);updateHost.Updates.CancelDownload();await pending;Assert(!launched&&!updateHost.Updates.Busy,"Cancelling stalled download never starts installation");view.Close();
                 Console.WriteLine("Responsive update UI checks passed: "+count);app.Shutdown(0);return;
             }
+            if(args.Contains("--verify-cad-input-overlay")){
+                string root=Path.Combine(output,"overlay-root");
+                string signals=Path.Combine(root,"ipc");Directory.CreateDirectory(signals);
+                using var overlayHost=new RuntimeHost(root,[],false);
+                var cad=new Window{Title="CAD overlay fixture",Width=720,Height=450,ShowActivated=false};
+                cad.Show();
+                IntPtr hwnd=new System.Windows.Interop.WindowInteropHelper(cad).Handle;
+                using var process=System.Diagnostics.Process.GetCurrentProcess();
+                var frame=new {kind="autocad",hwnd=hwnd.ToInt64(),pid=Environment.ProcessId,
+                    processStart=(process.StartTime.ToUniversalTime()-DateTime.UnixEpoch).TotalSeconds};
+                int opened=0;
+                var type=typeof(RuntimeHost).Assembly.GetType("CadToolkit.CadInputOverlay")!;
+                using var overlay=(IDisposable)Activator.CreateInstance(type,overlayHost,(Action)(()=>opened++))!;
+                Window? FindOverlay(string title)=>app.Windows.Cast<Window>().SingleOrDefault(window=>window.Title==title);
+                async Task Until(Func<bool> condition){
+                    for(int i=0;i<60&&!condition();i++)await Task.Delay(25);
+                    Assert(condition(),"Expected overlay transition");
+                }
+                var empty=JsonSerializer.SerializeToElement(new{windows=new[]{frame}});
+                overlayHost.ApplyWindowSnapshot(empty);
+                string id=Guid.NewGuid().ToString("N");
+                EnableWindow(hwnd,false);
+                try{
+                    await Task.Delay(100);
+                    Assert(FindOverlay("AI 修改中")==null,"An unrelated disabled CAD window does not show a lock");
+                    File.WriteAllText(Path.Combine(signals,"toolkit-input-lock.json"),JsonSerializer.Serialize(new{
+                        request_id=id,mode="write",hwnd=hwnd.ToInt64(),pid=Environment.ProcessId,processStart=frame.processStart}));
+                    await Until(()=>FindOverlay("AI 修改中")?.IsVisible==true);
+                    var red=FindOverlay("AI 修改中")!;
+                    Assert(((Grid)red.Content).IsHitTestVisible==false&&Find<TextBlock>(red).Any(t=>t.Text=="AI 修改中"),"Lock overlay shows a label without intercepting mouse");
+                    Capture(red,Path.Combine(output,"red-frame.png"));
+                    cad.WindowState=WindowState.Minimized;
+                    await Until(()=>FindOverlay("AI 修改中")==null);
+                    Assert(!IsWindowEnabled(hwnd),"Minimizing hides the overlay and preserves the input lock");
+                    cad.WindowState=WindowState.Normal;
+                    await Until(()=>FindOverlay("AI 修改中")?.IsVisible==true);
+                    Assert(!IsWindowEnabled(hwnd),"Restoring while locked restores the overlay without unlocking");
+                }finally{EnableWindow(hwnd,true);File.Delete(Path.Combine(signals,"toolkit-input-lock.json"));}
+                await Until(()=>FindOverlay("AI 修改中")==null);
+                overlayHost.ApplyWindowSnapshot(JsonSerializer.SerializeToElement(new{windows=new[]{frame},
+                    autocad_recovery=new {current_frame=frame,recovery=new {request_id="overlay-fixture"}}}));
+                await Until(()=>FindOverlay("結果待核對")?.IsVisible==true);
+                var amber=FindOverlay("結果待核對")!;
+                var button=Find<Button>(amber).Single(b=>b.Content?.ToString()=="開啟核對");
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert(opened==1,"Open review button invokes recovery route");
+                overlayHost.ApplyWindowSnapshot(empty);
+                await Until(()=>FindOverlay("結果待核對")==null);
+                cad.Close();
+                Console.WriteLine($"CAD input overlay checks passed: {count}");app.Shutdown(0);return;
+            }
+            if(args.Contains("--verify-status-scheduling")){
+                var clock=new MonitoringClock();
+                var stalledAutoCad=new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var stalledRhino=new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var requests=new List<(string Kind,string Mode)>();
+                var frames=ExperienceState.Names.Keys.Select((kind,index)=>new{kind,pid=index+1,hwnd=index+11,processStart=123,document_epoch=1}).ToArray();
+                string panelText=JsonSerializer.Serialize(new{windows=frames});
+                JsonElement Panel()=>JsonDocument.Parse(panelText).RootElement;
+                JsonElement Row(string kind)=>JsonSerializer.SerializeToElement(new{id=kind,installed=true,
+                    code=kind=="autocad"?"BRIDGE_OBSERVED":"READY",verified_windows=frames.Where(frame=>frame.kind==kind)});
+                bool holdRhino=false;
+                Task<JsonElement> Probe(string action,string[] arguments){
+                    if(action=="windows")return Task.FromResult(Panel());
+                    if(action=="history")return Task.FromResult(JsonDocument.Parse("[]").RootElement);
+                    var kind=arguments[0];requests.Add((kind,arguments[1]));
+                    if(kind=="autocad"){
+                        int attempts=requests.Count(r=>r.Kind==kind);
+                        if(attempts==1)return stalledAutoCad.Task;
+                        if(attempts==2)return Task.FromException<JsonElement>(new IOException("fixture retry"));
+                    }
+                    if(kind=="rhino"&&holdRhino)return stalledRhino.Task;
+                    return Task.FromResult(Row(kind));
+                }
+                using var monitor=new RuntimeHost(Path.Combine(output,"schedule-root"),[],false,Probe,clock:clock);
+                string Code(string kind)=>ExperienceState.Text(monitor.Rows.Single(row=>ExperienceState.Text(row,"id")==kind),"code");
+                monitor.ApplyWindowSnapshot(Panel());
+                var initial=monitor.RefreshDue();
+                Assert(!initial.IsCompleted&&Code("rhino")=="READY"&&Code("inventor")=="READY","Fast CADs publish before stalled AutoCAD");
+                await monitor.Recheck("rhino");
+                Assert(requests.Count(r=>r.Mode=="manual")==1&&requests.Contains(("rhino","manual"))&&!initial.IsCompleted,
+                    "Manual Rhino check is independent of stalled AutoCAD");
+                panelText=panelText.Replace("\"document_epoch\":1","\"document_epoch\":2");
+                monitor.ApplyWindowSnapshot(Panel());
+                Assert(Code("rhino")=="CHECKING"&&Code("inventor")=="READY","Document switch invalidates only its own row");
+                _=monitor.RefreshDue();
+                Assert(Code("rhino")=="READY"&&requests.Count(r=>r.Kind=="inventor")==1,"Document switch bypasses only its own cadence");
+                stalledAutoCad.SetException(new IOException("fixture timeout"));await initial;
+                Assert(monitor.CheckError("autocad")!=null&&monitor.CheckError("rhino")==null&&Code("rhino")=="READY",
+                    "An AutoCAD timeout has no effect on ready siblings");
+                async Task Advance(int seconds){clock.Advance(seconds);monitor.ApplyWindowSnapshot(Panel());await monitor.RefreshDue();}
+                await Advance(9);
+                Assert(requests.Count(r=>r.Kind=="autocad")==1&&requests.Count(r=>r.Kind=="inventor")==1,"No probe before its due time");
+                await Advance(1);await Advance(19);
+                Assert(requests.Count(r=>r.Kind=="autocad")==2&&requests.Count(r=>r.Kind=="inventor")==1,"Failure doubles only AutoCAD retry delay");
+                await Advance(1);
+                Assert(Code("autocad")=="BRIDGE_OBSERVED"&&requests.Count(r=>r.Kind=="inventor")==2,"Backoff recovery and stable cadence are independent");
+                holdRhino=true;clock.Advance(30);monitor.ApplyWindowSnapshot(Panel());var pending=monitor.RefreshDue();
+                clock.Advance(12);monitor.ApplyWindowSnapshot(Panel());_=monitor.RefreshDue();
+                Assert(!pending.IsCompleted&&Code("rhino")=="CHECKING"&&Code("inventor")=="READY","Expired verification is hidden while only that CAD is stalled");
+                stalledRhino.SetResult(Row("rhino"));await pending;
+                Assert(Code("rhino")=="READY","Fresh verification restores the row");
+                int beforeStableWindow=requests.Count;
+                holdRhino=false;
+                await monitor.Refresh();
+                for(int seconds=0;seconds<600;seconds+=2)await Advance(2);
+                var stableWindow=requests.Skip(beforeStableWindow).ToArray();
+                Assert(stableWindow.All(r=>r.Mode=="background")&&stableWindow.Count(r=>r.Kind=="autocad")==61
+                    &&stableWindow.Count(r=>r.Kind=="rhino")==21&&stableWindow.Count(r=>r.Kind=="inventor")==21,
+                    "Ten simulated minutes preserve the passive AutoCAD cadence and reduce stable Rhino and Inventor checks to every 30 seconds");
+                Console.WriteLine($"Independent scheduling checks passed: {count}");app.Shutdown(0);return;
+            }
             if(args.Contains("--repro-management-refresh")){
                 var faults=new List<string>();
                 var snapshot=JsonDocument.Parse("""{"rows":[{"id":"autocad","installed":true,"version":"3.2.0","update":"compatible","code":"CAD_NOT_RUNNING"},{"id":"inventor","installed":true,"version":"0.1.0","update":"compatible","code":"CAD_NOT_RUNNING"},{"id":"rhino","installed":true,"version":"0.5.3","update":"compatible","code":"CAD_NOT_RUNNING"}]}""").RootElement.Clone();
                 TaskCompletionSource<JsonElement>? response=null;
-                Task<JsonElement> ProbeManagement(string action,string[] arguments)=>action=="snapshot"?response!.Task:Task.FromResult(JsonDocument.Parse("""{"windows":[],"requests":[],"confirmations":[]}""").RootElement.Clone());
+                async Task<JsonElement> ProbeManagement(string action,string[] arguments){
+                    if(action=="status")return (await response!.Task).GetProperty("rows").EnumerateArray().Single(row=>ExperienceState.Text(row,"id")==arguments[0]);
+                    return JsonDocument.Parse(action=="history"?"[]":"""{"windows":[],"requests":[],"confirmations":[]}""").RootElement.Clone();
+                }
                 using var quietHost=new RuntimeHost(Path.Combine(output,"management-refresh-root"),[],false,ProbeManagement);
                 typeof(RuntimeHost).GetProperty("Snapshot")!.SetValue(quietHost,snapshot);
                 quietHost.ApplyWindowSnapshot(JsonDocument.Parse("""{"windows":[],"requests":[],"confirmations":[]}""").RootElement);
@@ -255,14 +378,18 @@ class DesktopChecks
             }
             if(args.Contains("--repro-refresh-cards")){
                 var delayed=new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);var second=new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);var secondStarted=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);int requests=0;
-                Task<JsonElement> Probe(string action,string[] arguments){if(action!="snapshot")return Task.FromResult(JsonDocument.Parse("""{"windows":[],"requests":[],"confirmations":[]}""").RootElement.Clone());requests++;if(requests==1)return delayed.Task;if(requests==2){secondStarted.SetResult(true);return second.Task;}return Task.FromException<JsonElement>(new InvalidOperationException("fixture diagnostic failure"));}
+                Task<JsonElement> Probe(string action,string[] arguments){
+                    if(action!="status")return Task.FromResult(JsonDocument.Parse(action=="history"?"[]":"""{"windows":[],"requests":[],"confirmations":[]}""").RootElement.Clone());
+                    if(arguments[0]!="rhino")return Task.FromResult(JsonSerializer.SerializeToElement(new{id=arguments[0],code="NOT_INSTALLED"}));
+                    requests++;if(requests==1)return delayed.Task;if(requests==2){secondStarted.SetResult(true);return second.Task;}return Task.FromException<JsonElement>(new InvalidOperationException("fixture diagnostic failure"));
+                }
                 using var checking=new RuntimeHost(Path.Combine(output,"checking-root"),[],false,Probe);
                 int changes=0;checking.Changed+=()=>changes++;
                 var view=new ManagerWindow(checking,(_,_)=>{});view.ShowActivated=false;view.Show();view.Navigate("install");view.UpdateLayout();
                 var faults=new List<string>();if(Find<TextBlock>(view).Any(t=>t.Text=="Toolkit 更新")&&Find<TextBlock>(view).Any(t=>t.Text=="MCP Toolkit"))faults.Add("Toolkit version and update cards are duplicated");
                 var refresh=checking.Refresh();if(changes==0||!checking.Message.Contains("檢查"))faults.Add("Refresh has no immediate visible progress event");
                 var queued=checking.Recheck("rhino");if(queued.IsCompleted||!checking.Message.Contains("排入"))faults.Add("Busy refresh drops the user's manual request");
-                var result=JsonDocument.Parse("""{"rows":[{"id":"rhino","installed":true,"managed":true,"pending":false,"code":"CAD_NOT_RUNNING","document":null}],"history":[]}""").RootElement.Clone();
+                var result=JsonDocument.Parse("""{"id":"rhino","installed":true,"managed":true,"pending":false,"code":"CAD_NOT_RUNNING","document":null}""").RootElement.Clone();
                 delayed.SetResult(result);await refresh;await secondStarted.Task;view.Navigate("overview");view.UpdateLayout();
                 if(!checking.IsManualCheck||!Find<Button>(view).Any(b=>System.Windows.Automation.AutomationProperties.GetAutomationId(b)=="recheck-rhino"&&!b.IsEnabled&&b.Content?.ToString()=="檢查中…"))faults.Add("Manual MCP check does not show a disabled progress button");
                 second.SetResult(result);await queued;

@@ -29,13 +29,56 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     def post(self, request):
         self.posts.append(request)
 
+    async def test_lt_open_rejects_a_success_receipt_without_the_drawing(self):
+        self.frame['product'] = 'AutoCAD LT'
+        self.channel.context = lambda f: dict(document=dict(self.doc), guard_protocol=4, lt_file_operations=1)
+        destination = self.root / 'open-me.dwg'
+        destination.touch()
+
+        def post(request):
+            self.post(request)
+            key = request['request_id']
+            atomic(self.channel.ipc / f'autocad_mcp_result_{key}.json',
+                   dict(request_id=key, ok=True, payload='opened'))
+
+        result = await self.channel.dispatch('drawing-open', {'path': str(destination)}, post, timeout=.02)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['code'], 'RECOVERY_REQUIRED')
+
+    async def test_lt_open_completes_after_native_document_activation(self):
+        self.frame['product'] = 'AutoCAD LT'
+        self.channel.context = lambda f: dict(document=dict(self.doc), guard_protocol=4,
+                                              lt_file_operations=1, phase='idle')
+        destination = self.root / 'open-me.dwg'
+        destination.touch()
+
+        def post(request):
+            self.post(request)
+            key = request['request_id']
+            atomic(self.channel.ipc / f'toolkit-receipt-{key}.json',
+                   dict(request_id=key, phase='opened_document', document_id=self.doc['id'], document_hwnd=84))
+
+        def activate(frame, handle, path):
+            self.assertEqual((frame, handle, path), (self.frame, 84, destination))
+            self.doc.update(id='document-two', path=str(destination))
+            return True
+
+        self.channel.activate_document = activate
+        result = await self.channel.dispatch('drawing-open', {'path': str(destination)}, post, timeout=.4)
+        self.assertTrue(result['ok'])
+        self.assertIn(str(destination), result['payload'])
+        self.assertFalse(self.channel.pending.exists())
+
     async def test_closed_cad_interrupts_and_does_not_replay_after_reopen(self):
+        marker = self.channel.ipc / 'toolkit-input-lock.json'
         def close(request):
             self.post(request)
+            atomic(marker, dict(request_id=request['request_id'], pid=self.frame['pid'], hwnd=self.frame['hwnd']))
             self.frames = []
         result = await self.channel.dispatch('execute-lisp', {'code_file': 'private.lsp'}, close, timeout=.1)
         self.assertEqual(result['code'], 'RECOVERY_REQUIRED')
         self.assertFalse(list((self.root/'ipc').glob('autocad_mcp_cmd_*.json')))
+        self.assertFalse(marker.exists())
         self.frames = [{**self.frame, 'pid': 124, 'processStart': time.time()+1}]
         self.doc['id'] = 'document-two'
         result = await self.channel.dispatch('create-circle', {}, self.post, timeout=.1)

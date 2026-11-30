@@ -1,15 +1,92 @@
 ;;; Fenced execution, loaded AFTER the pinned dispatcher's command whitelist.
 ;;; Reactor callbacks only observe; commands execute from this explicit entry.
-(defun mcp-toolkit-phase-write (request-id phase / file fp)
-  (setq *mcp-toolkit-phase* phase)
+(defun mcp-toolkit-receipt-write (request-id phase extra / file fp)
   (setq file (strcat *mcp-ipc-dir* "toolkit-receipt-" request-id ".json"))
   (if (setq fp (open (strcat file ".tmp") "w"))
     (progn
       (write-line (strcat "{\"request_id\":\"" request-id "\",\"phase\":\"" phase
-        "\",\"document_id\":\"" *mcp-toolkit-document-id* "\"}") fp)
+        "\",\"document_id\":\"" *mcp-toolkit-document-id* "\"" extra "}") fp)
       (close fp) (if (findfile file) (vl-file-delete file))
-      (vl-file-rename (strcat file ".tmp") file)))
+      (vl-file-rename (strcat file ".tmp") file))))
+
+(defun mcp-toolkit-phase-write (request-id phase)
+  (setq *mcp-toolkit-phase* phase)
+  (mcp-toolkit-receipt-write request-id phase "")
   (vl-catch-all-apply 'mcp-toolkit-context-write nil))
+
+(defun mcp-toolkit-lt-open-file (path / docs doc existing)
+  (setq docs (vla-get-Documents (vlax-get-acad-object)))
+  (vlax-for doc docs
+    (if (= (strcase (vla-get-FullName doc)) (strcase path)) (setq existing doc)))
+  (if (not existing) (setq existing (vla-Open docs path)))
+  (if (= (strcase (vla-get-FullName existing)) (strcase path)) (vla-get-HWND existing)))
+
+(defun mcp-toolkit-lt-open (text request-id result-file / path result pending)
+  (setq path (mcp-json-get-string text "path"))
+  (if (not (and path (findfile path)))
+    (mcp-write-result result-file request-id nil nil "DRAWING_FILE_NOT_FOUND")
+    (progn
+      ;; A new drawing can briefly activate during Open, then LT returns to
+      ;; this LISP's drawing. Report the exact native handle after Open returns.
+      (mcp-toolkit-phase-write request-id "opening_document")
+      (setq result (vl-catch-all-apply 'mcp-toolkit-lt-open-file
+                    (list (vl-string-translate "/" "\\" path))))
+      (setq *mcp-toolkit-phase* "idle"
+            pending (findfile (strcat *mcp-ipc-dir* "pcad-pending.json")))
+      (if (and pending
+               (= request-id (mcp-json-get-string (mcp-read-file-lines pending) "request_id")))
+        (cond
+          ((vl-catch-all-error-p result)
+            (mcp-write-result result-file request-id nil nil (vl-catch-all-error-message result)))
+          ((and (numberp result) (> result 0))
+            (mcp-toolkit-receipt-write request-id "opened_document"
+              (strcat ",\"document_hwnd\":" (vl-princ-to-string result))))
+          (T (mcp-write-result result-file request-id nil nil "DRAWING_OPEN_NOT_VERIFIED"))))
+      (vl-catch-all-apply 'mcp-toolkit-context-write nil))))
+
+(defun mcp-toolkit-lt-save-as (text / path app doc file-type)
+  (setq path (vl-string-translate "/" "\\" (mcp-json-get-string text "path"))
+        app (vlax-get-acad-object) doc (vla-get-ActiveDocument app))
+  (cond
+    ((= (strcase path) (strcase (vla-get-FullName doc)))
+      (vla-Save doc)
+      (cons T (strcat "\"saved to: " (mcp-escape-string path) "\"")))
+    ((findfile path) (cons nil "DRAWING_SAVE_TARGET_EXISTS"))
+    (T
+      (setq file-type (vla-get-SaveAsType (vla-get-OpenSave (vla-get-Preferences app))))
+      (vla-SaveAs doc path file-type)
+      (if (and (findfile path) (= (strcase path) (strcase (vla-get-FullName doc))))
+        (cons T (strcat "\"saved to: " (mcp-escape-string path) "\""))
+        (cons nil "DRAWING_SAVE_NOT_VERIFIED")))))
+
+(defun mcp-toolkit-dispatch-command (cmd text / path)
+  (if (and (= (strcase (getvar "PROGRAM")) "ACADLT") (= cmd "drawing-save")
+           (setq path (mcp-json-get-string text "path")) (> (strlen path) 0))
+    (mcp-toolkit-lt-save-as text)
+    (mcp-dispatch-command cmd text)))
+
+(defun mcp-toolkit-dispatch-with-input-lock (cmd text request-id / layer locked result)
+  (setq layer (mcp-json-get-string text "layer"))
+  ;; Only dispatchers that finish without an interactive prompt are eligible.
+  ;; Polyline and arc creation must not invoke a layer-creation command.
+  (cond
+    ((or (/= (strcase (getvar "PROGRAM")) "ACAD")
+         (and layer (not (tblsearch "LAYER" layer))))
+      (vl-catch-all-apply 'mcp-toolkit-dispatch-command (list cmd text)))
+    ((and (= cmd "create-polyline") (car (atoms-family 1 '("MCP-TOOLKIT-WRITE-POLYLINE"))))
+      (setq result (vl-catch-all-apply 'mcp-toolkit-write-polyline (list *mcp-ipc-dir* request-id)))
+      (if (and (= (type result) 'STR) (/= result "")) (cons T result)
+        (cons nil "CAD_POLYLINE_NOT_COMMITTED")))
+    ((and (member cmd '("create-arc" "entity-erase"))
+          (car (atoms-family 1 '("MCP-TOOLKIT-INPUT-LOCK-BEGIN"))))
+      (setq locked (vl-catch-all-apply 'mcp-toolkit-input-lock-begin (list *mcp-ipc-dir* request-id)))
+      (if (eq locked 1)
+        (progn
+          (setq result (vl-catch-all-apply 'mcp-toolkit-dispatch-command (list cmd text)))
+          (vl-catch-all-apply 'mcp-toolkit-input-lock-end (list request-id))
+          result)
+        (cons nil "CAD_INPUT_LOCK_NOT_ACQUIRED")))
+    (T (vl-catch-all-apply 'mcp-toolkit-dispatch-command (list cmd text)))))
 
 (defun c:mcp-dispatch (/ files file text request-id cmd result result-file old-osmode old-cmdecho)
   (setq files (vl-directory-files *mcp-ipc-dir* "autocad_mcp_cmd_*.json" 1))
@@ -36,13 +113,16 @@
             ((or *mcp-toolkit-native-busy* (> (getvar "CMDACTIVE") 0))
               (vl-file-delete file)
               (mcp-write-result result-file request-id nil nil "CAD_BUSY_NOT_EXECUTED"))
+            ((and (= (strcase (getvar "PROGRAM")) "ACADLT") (= cmd "drawing-open"))
+              (vl-file-delete file)
+              (mcp-toolkit-lt-open text request-id result-file))
             (T
               (vl-file-delete file)
               (mcp-toolkit-phase-write request-id "claimed")
               (setq old-osmode (getvar "OSMODE") old-cmdecho (getvar "CMDECHO"))
               (setvar "OSMODE" 0) (setvar "CMDECHO" 0)
               (mcp-toolkit-phase-write request-id "executing")
-              (setq result (vl-catch-all-apply 'mcp-dispatch-command (list cmd text)))
+              (setq result (mcp-toolkit-dispatch-with-input-lock cmd text request-id))
               ;; No ESC, retries, or implicit completion of interactive commands.
               (setvar "OSMODE" old-osmode) (setvar "CMDECHO" old-cmdecho)
               (if (vl-catch-all-error-p result) (setq result (cons nil (vl-catch-all-error-message result))))

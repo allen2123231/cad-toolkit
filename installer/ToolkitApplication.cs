@@ -21,6 +21,7 @@ public sealed class ToolkitApplication : IDisposable
     InstallWindow? wizard;
     WindowPicker? picker;
     AutoCadRecoveryWindow? recovery;
+    readonly CadInputOverlay? inputOverlay;
     string? shownRecovery;
     readonly HashSet<string> shownRequests=new();
     bool exiting;
@@ -37,10 +38,11 @@ public sealed class ToolkitApplication : IDisposable
         tray.BalloonTipClicked+=(_,_)=>ShowManager("settings");
         host.Updates.Notify+=version=>app.Dispatcher.BeginInvoke(()=>{tray.BalloonTipTitle="MCP Toolkit 有新版本";tray.BalloonTipText=version+" 已推出，點此查看內容並更新。";tray.ShowBalloonTip(8000);});
         host.Changed+=()=>{var old=tray.Icon;tray.Icon=ToolkitVisuals.TrayIcon(host.Connected);old?.Dispose();tray.Text="MCP Toolkit · "+host.Rows.Count(r=>ExperienceState.Text(r,"code")=="READY")+" 套可以使用";};
+        if(!installer)inputOverlay=new CadInputOverlay(host,ShowRecovery);
         host.WindowsChanged+=()=>{
             if(host.WindowPanel.TryGetProperty("autocad_recovery",out var state)&&state.TryGetProperty("recovery",out var interrupted)&&interrupted.ValueKind==System.Text.Json.JsonValueKind.Object){
                 string id=ExperienceState.Text(interrupted,"request_id");
-                if(id!=shownRecovery){shownRecovery=id;recovery??=new AutoCadRecoveryWindow(host);recovery.Closed+=(_,_)=>recovery=null;recovery.Show();recovery.Activate();}
+                if(id!=shownRecovery){shownRecovery=id;if(inputOverlay?.HasReviewTarget()!=true)ShowRecovery();}
             }else shownRecovery=null;
             var ids=host.WindowPanel.GetProperty("requests").EnumerateArray().Select(r=>ExperienceState.Text(r,"id")).Concat(host.WindowPanel.GetProperty("confirmations").EnumerateArray().Select(r=>ExperienceState.Text(r,"id")+":"+r.GetProperty("context").GetProperty("document_epoch").ToString())).ToArray();
             shownRequests.RemoveWhere(id=>!ids.Contains(id));
@@ -52,9 +54,23 @@ public sealed class ToolkitApplication : IDisposable
         else if(!args.Contains("--background")){
             if(File.Exists(Path.Combine(root,"state.json")))ShowManager(args.Contains("--page=mcps")?"mcps":"overview");else ShowSetup(null,0);
         }
-        if(!installer){_=host.Refresh();_=host.RefreshWindows();if(File.Exists(Path.Combine(root,"state.json")))app.Dispatcher.BeginInvoke(()=>host.Updates.Start());}
+        if(!installer){
+            _=host.Refresh();_=host.RefreshWindows();
+            if(File.Exists(Path.Combine(root,"state.json"))){
+                app.Dispatcher.BeginInvoke(()=>host.Updates.Start());
+                _=Task.Run(()=>{
+                    try{ToolkitService.TrimExtractedDownloadArchives(root);}
+                    catch(IOException){}catch(UnauthorizedAccessException){}
+                });
+            }
+        }
     }
     WindowPicker CreatePicker(){var view=new WindowPicker(host);view.Closed+=(_,_)=>picker=null;return view;}
+    void ShowRecovery(){
+        if(exiting)return;
+        if(recovery==null){recovery=new AutoCadRecoveryWindow(host);recovery.Closed+=(_,_)=>recovery=null;}
+        recovery.Show();recovery.Activate();
+    }
     void TogglePopup(){if(popup?.IsVisible==true){popup.Hide();return;}popup??=new TrayPanel(host,ShowManager);popup.ShowNearTray();}
     void ShowManager(string page){
         if(exiting)return;
@@ -74,7 +90,7 @@ public sealed class ToolkitApplication : IDisposable
         };wizard.Show();wizard.Activate();
     }
     async void Exit(){if(wizard!=null){var closing=wizard;closing.Close();if(closing.IsVisible)return;}if(!installer)try{await host.Run("clear-window-titles");}catch(Exception){}exiting=true;manager?.Close();popup?.Close();picker?.Close();recovery?.Close();app.Shutdown();}
-    public void Dispose(){exiting=true;waiter.Unregister(null);activate.Dispose();manageWaiter?.Unregister(null);manageActivate?.Dispose();tray.Visible=false;var icon=tray.Icon;tray.Dispose();icon?.Dispose();host.Dispose();}
+    public void Dispose(){exiting=true;inputOverlay?.Dispose();waiter.Unregister(null);activate.Dispose();manageWaiter?.Unregister(null);manageActivate?.Dispose();tray.Visible=false;var icon=tray.Icon;tray.Dispose();icon?.Dispose();host.Dispose();}
     public static string Root(string[] args)=>InstallLocation.Resolve(args);
     public static string Identity(string root)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(root.ToUpperInvariant())))[..20];
 }

@@ -13,7 +13,7 @@
             hwnd (vl-princ-to-string (vla-get-HWND app))
             file (strcat *mcp-ipc-dir* "toolkit-context-" hwnd ".json")
             tmp (strcat file ".tmp"))
-      (setq payload (strcat "{\"schema\":1,\"guard_protocol\":4,\"hwnd\":" hwnd
+      (setq payload (strcat "{\"schema\":1,\"guard_protocol\":4,\"lt_file_operations\":1,\"hwnd\":" hwnd
         ",\"phase\":\"" *mcp-toolkit-phase* "\""
         ",\"product\":\"" (mcp-escape-string (getvar "PROGRAM")) "\""
         ",\"version\":\"" (mcp-escape-string (getvar "ACADVER")) "\""

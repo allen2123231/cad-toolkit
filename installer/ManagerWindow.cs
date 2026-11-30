@@ -94,12 +94,13 @@ public sealed class ManagerWindow : Window
         System.Windows.Automation.AutomationProperties.SetAutomationId(button,"recheck-"+(kind??"all"));return button;
     }
     void UpdateRecheckButton(Button button,string? kind){
-        bool checking=host.IsChecking&&host.IsManualCheck&&(kind==null||host.CheckingKind==null||host.CheckingKind==kind);
-        button.Content=checking?"檢查中…":"重新檢查";button.IsEnabled=!(host.IsChecking&&host.IsManualCheck);
+        bool checking=host.IsManuallyChecking(kind);
+        button.Content=checking?"檢查中…":"重新檢查";button.IsEnabled=!checking;
     }
     public static string Label(JsonElement row)=>Get(row,"code") switch {
-        "CHECK_FAILED"=>"檢查失敗",
+        "CHECK_FAILED"=>"檢查失敗","BRIDGE_OBSERVED"=>"已觀察到橋接",
         "RECOVERY_REQUIRED"=>"修改暫停・待確認",
+        "NOT_ENABLED" when Get(row,"id")=="autocad"&&ExperienceState.Flag(row,"pending")=>"等待重新檢查",
         "READY"=>"可以使用","NOT_INSTALLED"=>"需要安裝","CAD_NOT_RUNNING"=>"等待開啟","BACKGROUND_ONLY"=>"等待顯示視窗","CHECKING"=>"檢查中","TARGET_MISMATCH"=>"等待連線視窗","NO_DOCUMENT"=>"等待文件","NOT_ENABLED"=>"正在準備連線","SELECT_TARGET"=>"選擇視窗","VERSION_MISMATCH"=>"版本不符","BUSY"=>"指令進行中","STARTING"=>"啟動中","LICENSING_ERROR"=>"授權元件異常","CHECK_TIMEOUT"=>"等待回應",_=>"需要檢查連線"};
     public static Brush StatusColor(JsonElement row)=>Get(row,"code")=="READY"?Color("#2F9461"):Get(row,"code") is "CAD_NOT_RUNNING" or "NOT_INSTALLED"?Muted:Color("#B17A24");
     public static FrameworkElement Status(JsonElement row) => new Border{Background=Get(row,"code")=="READY"?Color("#EDF8F0"):Soft,CornerRadius=new CornerRadius(4),Padding=new Thickness(9,3,9,3),Child=Text(Label(row),11,color:StatusColor(row)),HorizontalAlignment=HorizontalAlignment.Right};
@@ -130,7 +131,7 @@ public sealed class ManagerWindow : Window
         if(code=="SELECT_TARGET"&&kind!="rhino")panel.Children.Add(Text("目前可查看、命名與定位各個視窗。這套軟體的多視窗對話綁定尚未開放。",11,color:Muted));
         foreach(var window in host.Windows.Where(w=>Get(w,"kind")==kind))WindowCards.Add(panel,host,window,this);
         var details=new StackPanel();
-        if(host.CheckError!=null)details.Children.Add(Text("檢查錯誤："+host.CheckError,11,color:Color("#B17A24")));
+        if(host.CheckError(kind) is string checkError)details.Children.Add(Text("檢查錯誤："+checkError,11,color:Color("#B17A24")));
         details.Children.Add(Text("連線來源："+(ExperienceState.Flag(row,"managed")?"MCP Toolkit 管理":"既有獨立設定"),11,color:Muted));
         if(row.TryGetProperty("pids",out var pids))details.Children.Add(Text("程序 PID："+string.Join(", ",pids.EnumerateArray().Select(p=>p.ToString())),11,color:Muted));
         if(row.TryGetProperty("document",out var document)&&document.ValueKind==JsonValueKind.Object){details.Children.Add(Text("文件位置："+Get(document,"path","尚未儲存"),11,color:Muted));details.Children.Add(Text("單位："+Get(document,"units","尚未確認"),11,color:Muted));}
@@ -167,7 +168,7 @@ public sealed class ManagerWindow : Window
             if(host.Updates.CanCancel)updates.Children.Add(Button("取消下載",host.Updates.CancelDownload));
         }
         var toolkitActions=new WrapPanel();var check=Button("檢查更新",async()=>await host.Updates.Check(true));check.IsEnabled=!host.Updates.Busy;toolkitActions.Children.Add(check);
-        toolkitActions.Children.Add(Button("管理 MCP",()=>Navigate("mcps")));toolkitActions.Children.Add(Button("查看發布版本 ↗",()=>Process.Start(new ProcessStartInfo("https://github.com/allen2123231/cad-toolkit/releases"){UseShellExecute=true})));updates.Children.Add(toolkitActions);
+        toolkitActions.Children.Add(Button("管理 MCP",()=>Navigate("mcps")));toolkitActions.Children.Add(Button("查看發布版本 ↗",()=>Process.Start(new ProcessStartInfo(host.Updates.ReleasePage){UseShellExecute=true})));updates.Children.Add(toolkitActions);
         if(host.Updates.Visible){
             var release=host.Updates.Available!.Value;updates.Children.Add(Text("可更新至 "+host.Updates.Version,16,true));
             updates.Children.Add(MarkdownNotes.View(ExperienceState.Text(release,"notes")));
@@ -216,15 +217,21 @@ public sealed class ManagerWindow : Window
         System.Windows.Automation.AutomationProperties.SetAutomationId(openRoadmap,"open-roadmap");
         roadmap.Children.Add(openRoadmap);
         var updates=Card("更新與通知","啟動時及每天背景檢查；同一版本只通知一次，未更新時面板保留提示。");
-        foreach(var item in new[]{("自動檢查更新",host.Updates.Preferences.Automatic,0),("顯示 Windows 更新通知",host.Updates.Preferences.Notifications,1),("接收 Beta 測試版更新",host.Updates.Preferences.Beta,2)}){
+        foreach(var item in new[]{("自動檢查更新",host.Updates.Preferences.Automatic,0),("顯示 Windows 更新通知",host.Updates.Preferences.Notifications,1)}){
             var option=new CheckBox{Content=item.Item1,IsChecked=item.Item2,Margin=new Thickness(0,8,0,0)};
-            option.Click+=(_,_)=>{bool value=option.IsChecked==true;if(item.Item3==0)host.Updates.Preferences.Automatic=value;else if(item.Item3==1)host.Updates.Preferences.Notifications=value;else host.Updates.Preferences.Beta=value;host.Updates.Save();};updates.Children.Add(option);
+            option.Click+=(_,_)=>{bool value=option.IsChecked==true;if(item.Item3==0)host.Updates.Preferences.Automatic=value;else host.Updates.Preferences.Notifications=value;host.Updates.Save();};updates.Children.Add(option);
         }
+        updates.Children.Add(Text("更新頻道",12,color:Muted));
+        var channels=new ComboBox{Margin=new Thickness(0,8,0,8),MinHeight=32,IsEnabled=!host.Updates.Busy};
+        foreach(var pair in new[]{("stable","正式版"),("beta","Beta 測試版"),("preview","Preview 開發預覽版")})channels.Items.Add(new ComboBoxItem{Tag=pair.Item1,Content=pair.Item2});
+        channels.SelectedIndex=host.Updates.Preferences.Channel switch{"stable"=>0,"preview"=>2,_=>1};
+        channels.SelectionChanged+=async(_,_)=>{if(channels.SelectedItem is ComboBoxItem item)await host.Updates.SelectChannel((string)item.Tag);};
+        System.Windows.Automation.AutomationProperties.SetAutomationId(channels,"update-channel");updates.Children.Add(channels);
         var startup=Card("啟動與常駐","關閉管理視窗會縮到系統匣。從圖示的右鍵選單可完整結束程式。");
         using var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");bool enabled=key?.GetValue("McpToolkit")!=null;
         var toggle=new CheckBox{Content="登入 Windows 時啟動 MCP Toolkit",IsChecked=enabled,Margin=new Thickness(0,12,0,8)};
         toggle.Click+=(_,_)=>{try{using var run=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");if(toggle.IsChecked==true)run.SetValue("McpToolkit",$"\"{Environment.ProcessPath}\" --background \"--root={host.Root}\"");else run.DeleteValue("McpToolkit",false);}catch(Exception ex){Error(ex);}};startup.Children.Add(toggle);
-        var privacy=Card("本機指令紀錄","只記錄 Toolkit 所管理 MCP 的新對話。保留最近 7 天、最多 2,000 筆；不會記錄參數、完整輸出或提示詞。");privacy.Children.Add(Button("清除最近指令",async()=>{if(MessageBox.Show(this,"清除這台電腦的 Toolkit 指令紀錄？","MCP Toolkit",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;try{await host.Run("clear-history");await host.Refresh();}catch(Exception ex){Error(ex);}}));
+        var privacy=Card("本機指令紀錄","只記錄 Toolkit 所管理 MCP 的新對話。保留最近 7 天、最多 2,000 筆；不會記錄參數、完整輸出或提示詞。");privacy.Children.Add(Button("清除最近指令",async()=>{if(MessageBox.Show(this,"清除這台電腦的 Toolkit 指令紀錄？","MCP Toolkit",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;try{await host.Run("clear-history");await host.RefreshHistory(afterClear:true);}catch(Exception ex){Error(ex);}}));
         var config=Card("元件與問題處理","Rhino 首次安裝後需重新開啟軟體；AutoCAD 自動載入套件由安裝按鈕設定；Inventor 使用內建 COM 連線。");config.Children.Add(Button("開啟 MCP 管理",()=>Navigate("mcps")));
         config.Children.Add(Button("還原上一組設定",async()=>await Manage("rollback","還原上一組 MCP 設定？目前文件會保留，完成後需在 Codex 開啟新對話。")));
         config.Children.Add(Button("完整解除安裝 MCP Toolkit",()=>{try{UninstallCleanup.Launch(host.Root);}catch(Exception ex){Error(ex);}}));

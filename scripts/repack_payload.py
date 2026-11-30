@@ -2,10 +2,13 @@
 from pathlib import Path
 import shutil
 import sys
+import os
 import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine"))
 from common import atomic_json, read_json, sha256
+from release_policy import asset_url
+from build_payload import build_autocad_input_lock
 payload = ROOT / ".build/payload"
 for folder in ("engine", "plugins", "docs"):
     shutil.copytree(ROOT / folder, payload / folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
@@ -19,6 +22,7 @@ assert manifest['python'] == sources['python'] and manifest['uv'] == sources['uv
 manifest['version'] = sources['version']
 for component, spec in sources['components'].items():
     manifest['components'][component]['package_version'] = spec.get('package_version')
+build_autocad_input_lock(os.environ.get('MCP_TOOLKIT_DOTNET', 'dotnet'), payload / 'cad/autocad')
 manifest["files"] = {p.relative_to(payload).as_posix(): sha256(p) for p in sorted(payload.rglob("*"))
                      if p.is_file() and p.name != "bundle.json" and "__pycache__" not in p.parts}
 atomic_json(payload / "bundle.json", manifest)
@@ -28,7 +32,7 @@ with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         if p.is_file() and "__pycache__" not in p.parts: z.write(p, p.relative_to(payload))
 release = read_json(ROOT / "installer/release.json")
 release['version'] = sources['version']
-release['payload']['url'] = f"https://github.com/allen2123231/cad-toolkit/releases/download/v{sources['version']}/cad-toolkit-payload.zip"
+release['payload']['url'] = asset_url(sources['version'], 'cad-toolkit-payload.zip')
 release["payload"].update(sha256=sha256(archive), size=archive.stat().st_size)
 atomic_json(ROOT / "installer/release.json", release)
 print("Repacked " + str(archive))

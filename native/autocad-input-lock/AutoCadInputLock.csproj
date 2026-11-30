@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>McpToolkit.AutoCAD.InputLock</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(AutoCadDir)' == ''">
+    <PackageReference Include="AutoCAD.NET" Version="25.1.0" ExcludeAssets="runtime" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AutoCadDir)' != ''">
+    <Reference Include="AcCoreMgd" HintPath="$(AutoCadDir)/accoremgd.dll" Private="false" />
+    <Reference Include="AcDbMgd" HintPath="$(AutoCadDir)/acdbmgd.dll" Private="false" />
+    <Reference Include="AcMgd" HintPath="$(AutoCadDir)/acmgd.dll" Private="false" />
+  </ItemGroup>
+</Project>

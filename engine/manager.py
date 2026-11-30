@@ -308,7 +308,9 @@ class Manager:
         if failure is not None:
             emit('部分元件安裝失敗；已完成的 MCP 與原有安裝均已保留，可只重試失敗的元件。',step='setup',outcome='needs_action')
             raise failure
-        emit('安裝完成。開啟軟體後會自動檢查並啟用連線，不需要輸入啟動指令。', step='setup', outcome='completed')
+        message = ('安裝完成。開啟 AutoCAD 並載入圖面後，請在 MCP 狀態按「重新檢查」完成啟用。'
+                   if 'autocad' in selected else '安裝完成。開啟軟體後會自動檢查並啟用連線。')
+        emit(message, step='setup', outcome='completed')
 
     def configure_rhino(self):
         from rhino_setup import install_plugin

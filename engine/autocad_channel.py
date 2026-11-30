@@ -78,6 +78,9 @@ def failed(code):
         'BRIDGE_UPDATE_REQUIRED':'AutoCAD／LT 外掛需要更新。請在 Toolkit 修復並儲存、重新開啟軟體，不需要輸入載入指令。',
         'DESKTOP_BUSY_OTHER_CLIENT':'另一個要求正在使用 AutoCAD 通道。此次要求未排入執行，稍後請重新提出。',
         'READ_FAILED':'唯讀查詢未完成，沒有解除修改暫停，也沒有重送操作。',
+        'DRAWING_PATH_INVALID':'請指定完整的 DWG 檔案路徑。',
+        'DRAWING_FILE_NOT_FOUND':'找不到要開啟的 DWG，未傳送指令。',
+        'DRAWING_OPEN_NOT_VERIFIED':'LT 無法確認目標 DWG 為目前圖面。請先查看 LT 已開啟的分頁。',
         'RECOVERY_TARGET_CHANGED':'視窗或圖面已變更，請回到中斷時的圖面後重新檢查；無法確認時請儲存並重開 CAD。',
         'RECOVERY_MAIL_CONFLICT':'有其他待確認要求，已停止恢復；請保留紀錄供檢查，不會執行或重送。',
         'RECOVERY_PROOF_INVALID':'外掛未能確認舊指令已隔離，修改仍暫停。請稍後重新檢查，或儲存並重開 CAD。',
@@ -88,9 +91,10 @@ def failed(code):
 
 
 class Channel:
-    def __init__(self, root, frames, context, alive=None):
+    def __init__(self, root, frames, context, alive=None, activate_document=None):
         self.root=Path(root); self.ipc=self.root/'ipc'; self.frames=frames; self.context=context
         self.alive=alive or (lambda frame:any(identity(w)==frame for w in self.frames()))
+        self.activate_document=activate_document
         self.pending=self.ipc/'pcad-pending.json'; self.recovery=self.ipc/'toolkit-recovery.json'
 
     def target(self):
@@ -179,6 +183,11 @@ class Channel:
                 dead=not any(w.get('kind')=='autocad' for w in self.frames())
             if dead:
                 record['closed_observed']=True
+                lock_path=self.ipc/'toolkit-input-lock.json'
+                lock=read(lock_path,{})
+                if (lock.get('request_id')==key and record.get('frame')
+                    and lock.get('pid')==record['frame']['pid'] and lock.get('hwnd')==record['frame']['hwnd']):
+                    lock_path.unlink(missing_ok=True)
                 # Do not move a different request if an obsolete client wrote it.
                 if pending and pending.get('request_id')==key: self._quarantine(record)
             atomic(self.recovery,record)
@@ -300,6 +309,18 @@ class Channel:
                         folder=self.ipc/'toolkit-interrupted-reads';folder.mkdir(exist_ok=True)
                         os.replace(stale,folder/(uuid.uuid4().hex+'-'+stale.name))
                     return await self._read_dispatch(command,params,post,timeout,frame,context)
+                lt_open=frame.get('product')=='AutoCAD LT' and command=='drawing-open'
+                lt_save_as=(frame.get('product')=='AutoCAD LT' and command=='drawing-save' and bool(params.get('path')))
+                if lt_open or lt_save_as:
+                    if context.get('lt_file_operations')!=1:return failed('BRIDGE_UPDATE_REQUIRED')
+                    path=params.get('path')
+                    if not isinstance(path,str) or not Path(path).is_absolute() or Path(path).suffix.lower()!='.dwg':
+                        return failed('DRAWING_PATH_INVALID')
+                    destination=Path(os.path.abspath(path))
+                    if lt_open and not destination.is_file():return failed('DRAWING_FILE_NOT_FOUND')
+                    params={**params,'path':str(destination)}
+                    if lt_open and self._same_drawing_path(context['document'].get('path'),destination):
+                        return dict(ok=True,payload='opened: '+str(destination))
                 key=uuid.uuid4().hex
                 record=dict(request_id=key,command=command,frame=identity(frame),document=context['document'],stage='prepared',ts=time.time())
                 self._journal(record)
@@ -319,9 +340,34 @@ class Channel:
                         except BaseException as exc:notices.put(exc)
                     threading.Thread(target=notify,daemon=True,name='cad-notify-'+key[:8]).start()
                     deadline=time.monotonic()+timeout
+                    activated=False
                     while True:
                         result_path=self.ipc/f'autocad_mcp_result_{key}.json'
                         result=read(result_path)
+                        native=read(self.ipc/f'toolkit-receipt-{key}.json',{})
+                        if lt_open and not (result and result.get('request_id')==key and not result.get('ok')):
+                            # LT returns to the originating LISP document after Open.
+                            # Wait for its native handle receipt before activating the
+                            # new tab and observing the new active document context.
+                            result=None
+                            if (native.get('request_id')==key and native.get('phase')=='opened_document'
+                                and native.get('document_id')==context['document']['id']):
+                                live_frame,live_context,live_error=self.target()
+                                if not live_error and identity(live_frame)==identity(frame):
+                                    live_doc=live_context['document']
+                                    if activated:
+                                        if (live_doc['id']!=context['document']['id']
+                                            and self._same_drawing_path(live_doc.get('path'),destination)):
+                                            result=dict(request_id=key,ok=True,payload='opened: '+str(destination))
+                                    elif live_context.get('phase')=='idle' and not live_doc.get('cmdactive'):
+                                        handle=native.get('document_hwnd')
+                                        still_target=(live_doc['id']==context['document']['id']
+                                                      or self._same_drawing_path(live_doc.get('path'),destination))
+                                        if still_target and type(handle) is int and handle>0 and self.activate_document:
+                                            activated=self.activate_document(frame,handle,destination)
+                                        if not activated:
+                                            result=failed('DRAWING_OPEN_NOT_VERIFIED')
+                                            result['request_id']=key
                         if result and result.get('request_id')==key:
                             record.update(stage='completed',finished_at=time.time(),ok=result.get('ok',False))
                             self._journal(record)
@@ -331,7 +377,6 @@ class Channel:
                             result_path.unlink(missing_ok=True)
                             return result
                         if not notices.empty():raise notices.get_nowait()
-                        native=read(self.ipc/f'toolkit-receipt-{key}.json',{})
                         if native.get('request_id')==key and native.get('phase')=='waiting_input':
                             self._unknown(request,'native_waiting_for_input')
                             return failed('RECOVERY_REQUIRED')
@@ -357,6 +402,10 @@ class Channel:
         except RuntimeError as exc:
             if str(exc)=='DESKTOP_BUSY_OTHER_CLIENT':return failed(str(exc))
             raise
+
+    @staticmethod
+    def _same_drawing_path(actual, expected):
+        return bool(actual) and os.path.normcase(os.path.normpath(actual))==os.path.normcase(os.fspath(expected))
 
     async def _read_dispatch(self,command,params,post,timeout,frame,context,access='read'):
         key=uuid.uuid4().hex
@@ -416,4 +465,21 @@ def local_channel(root):
         value=read_context(root,frame)
         u,_=window_scan.api();value['modal']=not bool(u.IsWindowEnabled(int(frame['hwnd'])))
         return value
-    return Channel(root,lambda:window_scan.scan(include_hidden=True),context,alive)
+    def activate_document(frame,handle,destination):
+        import win32con
+        import win32gui
+        import win32process
+        try:
+            hwnd=frame['hwnd']
+            mdi=win32gui.FindWindowEx(hwnd,0,'MDIClient',None)
+            if (not mdi or not win32gui.IsWindowEnabled(hwnd) or win32gui.GetParent(handle)!=mdi
+                or win32process.GetWindowThreadProcessId(handle)[1]!=frame['pid']
+                or win32gui.GetWindowText(handle).casefold()!=destination.name.casefold()):
+                return False
+            flags=win32con.SMTO_ABORTIFHUNG
+            win32gui.SendMessageTimeout(mdi,win32con.WM_MDIACTIVATE,handle,0,flags,1000)
+            _,active=win32gui.SendMessageTimeout(mdi,win32con.WM_MDIGETACTIVE,0,0,flags,1000)
+            return active==handle
+        except win32gui.error:
+            return False
+    return Channel(root,lambda:window_scan.scan(include_hidden=True),context,alive,activate_document)

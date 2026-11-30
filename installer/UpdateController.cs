@@ -9,7 +9,9 @@ namespace CadToolkit;
 public sealed class UpdatePreferences {
     public bool Automatic {get;set;}=true;
     public bool Notifications {get;set;}=true;
-    public bool Beta {get;set;}=true;
+    string channel="beta";
+    public bool Beta {get=>channel!="stable";set=>channel=value?"beta":"stable";}
+    public string Channel {get=>channel;set=>channel=value is "stable" or "beta" or "preview"?value:throw new JsonException("更新頻道不符。");}
     public DateTimeOffset? LastAttempt {get;set;}
     public DateTimeOffset? LastSuccess {get;set;}
     public DateTimeOffset? RemindAfter {get;set;}
@@ -23,6 +25,7 @@ public sealed class UpdateController : IDisposable {
     readonly DispatcherTimer timer=new(){Interval=TimeSpan.FromHours(1)};
     readonly CancellationTokenSource stop=new();
     public UpdatePreferences Preferences {get;}
+    public string ReleasePage=>service.Policy.ReleasePage;
     public JsonElement? Available {get;private set;}
     public bool Busy {get;private set;}
     public bool Applying {get;private set;}
@@ -43,8 +46,8 @@ public sealed class UpdateController : IDisposable {
     public Func<string[],string?> ApplicationBlocker {get;set;}=CloseApplications;
     public string? Version=>Available is JsonElement value?ExperienceState.Text(value,"version"):null;
     public bool Visible=>Version!=null&&Version!=Preferences.SkippedVersion;
-    public UpdateController(string root,HttpClient? client=null){
-        this.root=root;file=Path.Combine(root,"updates.json");service=new ToolkitService(root,client);
+    public UpdateController(string root,HttpClient? client=null,UpdatePolicy? policy=null){
+        this.root=root;file=Path.Combine(root,"updates.json");service=new ToolkitService(root,client,policy);
         try{Preferences=JsonSerializer.Deserialize<UpdatePreferences>(File.ReadAllText(file))??new(){Beta=service.Version.Contains('-')};}catch(Exception ex) when(ex is IOException or JsonException){Preferences=new(){Beta=service.Version.Contains('-')};}
         service.Progress=value=>Percent=value;service.Report=text=>{lastActivity=DateTime.UtcNow;Message=(Applying?Stage+" · ":"")+text;Changed?.Invoke();};
         timer.Tick+=async(_,_)=>await Check();
@@ -65,7 +68,8 @@ public sealed class UpdateController : IDisposable {
         Busy=true;Message="正在檢查更新…";Preferences.LastAttempt=DateTimeOffset.UtcNow;Save();
         try{
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);timeout.CancelAfter(TimeSpan.FromSeconds(25));service.Token=timeout.Token;
-            await service.CheckUpdate(Preferences.Beta);Available=service.Update;Preferences.LastSuccess=DateTimeOffset.UtcNow;
+            Available=null;
+            await service.CheckUpdate(Preferences.Channel);Available=service.Update;Preferences.LastSuccess=DateTimeOffset.UtcNow;
             if(manual&&Version!=null){Preferences.SkippedVersion=null;Preferences.RemindAfter=null;}
             Message=Version==null?"目前已是所選通道最新版本":"新版可用："+Version+(Available!.Value.GetProperty("beta").GetBoolean()?" · Beta 測試版":"");
             if(Visible&&Preferences.Notifications&&Preferences.NotifiedVersion!=Version&&(!Preferences.RemindAfter.HasValue||DateTimeOffset.UtcNow>=Preferences.RemindAfter)){
@@ -75,6 +79,12 @@ public sealed class UpdateController : IDisposable {
         finally{Busy=false;Save();}
     }
     public void Later(){Preferences.RemindAfter=DateTimeOffset.UtcNow.AddDays(1);Preferences.NotifiedVersion=null;Save();}
+    public async Task SelectChannel(string channel){
+        if(Busy)return;
+        Preferences.Channel=channel;Available=null;Preferences.LastAttempt=null;
+        Preferences.SkippedVersion=null;Preferences.NotifiedVersion=null;Preferences.RemindAfter=null;
+        Save();await Check(true);
+    }
     public void Skip(){Preferences.SkippedVersion=Version;Save();}
     public static string[] Components(string root){
         var state=ExperienceState.Read(root);var selected=new HashSet<string>();
@@ -113,6 +123,7 @@ public sealed class UpdateController : IDisposable {
             await service.Download(release.GetProperty("payload").GetProperty("url").GetString()!,Path.Combine(folder,"cad-toolkit-payload.zip"),release.GetProperty("payload").GetProperty("sha256").GetString()!);
             Step("2／3 下載安裝程式");
             await service.Download(spec.GetProperty("url").GetString()!,exe,spec.GetProperty("sha256").GetString()!);
+            if(service.Policy.RequireAuthenticode)Authenticode.Verify(exe);
             service.Token.ThrowIfCancellationRequested();downloadStop.Dispose();downloadStop=null;
             Step("3／3 開啟更新視窗");await Task.Yield();
             var start=new ProcessStartInfo(exe){UseShellExecute=true};start.ArgumentList.Add("--apply-update");start.ArgumentList.Add("--root="+root);start.ArgumentList.Add("--expected-version="+version);

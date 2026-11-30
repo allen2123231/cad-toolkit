@@ -13,6 +13,13 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine"))
 from common import atomic_json, download, extract_zip, read_json, run, sha256
+from release_policy import asset_url
+
+def build_autocad_input_lock(dotnet, target):
+    project = ROOT / "native/autocad-input-lock/AutoCadInputLock.csproj"
+    output = ROOT / ".build/native/toolkit-autocad-lock"
+    run([dotnet, "build", project, "-c", "Release", "-o", output, "--nologo"], timeout=300)
+    shutil.copy2(output / "McpToolkit.AutoCAD.InputLock.dll", target)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -106,7 +113,9 @@ def main():
         licenses = payload / "licenses" / name
         licenses.mkdir(parents=True, exist_ok=True)
         for license_file in source.glob("LICENSE*"): shutil.copy2(license_file, licenses / license_file.name)
-        if name == "autocad": shutil.copytree(source / "lisp-code", payload / "cad/autocad", dirs_exist_ok=True)
+        if name == "autocad":
+            shutil.copytree(source / "lisp-code", payload / "cad/autocad", dirs_exist_ok=True)
+            build_autocad_input_lock(args.dotnet, payload / "cad/autocad")
         if name == "rhino":
             asset = spec.get("plugin_asset", {"version": spec["package_version"]})
             if tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] != asset["version"]:
@@ -141,7 +150,7 @@ def main():
         for p in sorted(payload.rglob("*")):
             if p.is_file() and "__pycache__" not in p.parts: z.write(p, p.relative_to(payload))
     atomic_json(ROOT / "installer/release.json", {"version": sources["version"], "payload": {
-        "url": f"https://github.com/allen2123231/cad-toolkit/releases/download/v{sources['version']}/cad-toolkit-payload.zip",
+        "url": asset_url(sources['version'], 'cad-toolkit-payload.zip'),
         "sha256": sha256(archive), "size": archive.stat().st_size}})
     print("Payload ready: " + str(archive), flush=True)
 

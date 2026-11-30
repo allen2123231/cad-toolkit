@@ -27,7 +27,8 @@ class LTTests(unittest.TestCase):
 
     def test_snapshot_counts_full_and_lt_for_ambiguity(self):
         result=Mock(returncode=0,stdout='"acad.exe","1234","Console","1","10 K"\n"acadlt.exe","5678","Console","1","10 K"\n')
-        with patch('runtime.subprocess.run',return_value=result):self.assertEqual(runtime.running_processes()['autocad'],[1234,5678])
+        # Exercise CSV fallback independently of the host's native process table.
+        with patch('runtime.os.name','posix'),patch('runtime.subprocess.run',return_value=result):self.assertEqual(runtime.running_processes()['autocad'],[1234,5678])
 
     def test_existing_lt_is_reused_without_launch(self):
         frame={'kind':'autocad','pid':1234,'hwnd':42,'visible':True}

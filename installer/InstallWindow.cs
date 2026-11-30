@@ -94,7 +94,9 @@ public sealed class InstallWindow : Window
         finally{busy=false;transaction=false;heartbeat.Stop();elapsed.Stop();progress.IsIndeterminate=false;cancellation.Dispose();}
         body.Children.Clear();footer.Children.Clear();
         body.Children.Add(Text(failure!=null?"安裝尚未完成":needsAction.Count>0?"元件已安裝，部分設定待完成":"安裝完成",26,true));
-        body.Children.Add(Text(failure??"開啟要使用的軟體，MCP Toolkit 會自動檢查並啟用連線。到 Codex 開啟新對話後，就可以提出需求。",13,color:Muted));
+        body.Children.Add(Text(failure??"開啟要使用的軟體，確認連線後到 Codex 開啟新對話。",13,color:Muted));
+        if(failure==null&&selected.Contains("autocad"))
+            body.Children.Add(Text("AutoCAD／LT 初次啟用時，請先開啟圖面，再到 MCP 狀態按「重新檢查」。",13,color:Muted));
         foreach(string kind in selected){var row=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,12,0,0)};row.Children.Add(NativeIcon(kind));row.Children.Add(Text(ExperienceState.Names[kind]+" MCP",15,true));body.Children.Add(row);body.Children.Add(Button("開啟 "+ExperienceState.Names[kind],async()=>{
             try{using var installedHost=new RuntimeHost(service.Root,[],false);status.Text=await installedHost.OpenCad(kind);}catch(Exception ex){status.Text=ex.Message;}
         }));}

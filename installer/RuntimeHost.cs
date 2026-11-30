@@ -18,31 +18,46 @@ public sealed class RuntimeHost : IDisposable
     public UpdateController Updates {get;}
     public JsonElement Snapshot { get; private set; }=JsonDocument.Parse("{\"rows\":[],\"history\":[]}").RootElement.Clone();
     public string Message { get; private set; }="正在檢查本機連線…";
-    public bool IsChecking { get; private set; }
-    public bool IsManualCheck {get;private set;}
-    public string? CheckingKind {get;private set;}
-    public string? CheckError {get;private set;}
-    readonly Dictionary<string,DateTime> checkedAt=new();
-    TaskCompletionSource<bool>? checkFinished,windowsFinished;
-    Task? queuedRecheck;
-    public DateTime? LastCheckedAt(string kind)=>checkedAt.TryGetValue(kind,out var at)?at:null;
+    sealed class MonitorSlot
+    {
+        public Task? Running, Manual;
+        public DateTime Due, Expires;
+        public DateTime? CheckedAt;
+        public int Failures, Revision;
+        public string? Error;
+        public string DocumentToken="";
+    }
+    readonly Dictionary<string,MonitorSlot> monitors=ExperienceState.Names.Keys.ToDictionary(kind=>kind,_=>new MonitorSlot());
+    readonly SemaphoreSlim activationGate=new(1,1);
+    readonly TimeProvider clock;
+    DateTime Now=>clock.GetUtcNow().UtcDateTime;
+    public bool IsManualCheck=>IsManuallyChecking(null);
+    public bool IsChecking=>IsManualCheck||monitors.Values.Any(slot=>slot.Running is {IsCompleted:false});
+    public bool IsManuallyChecking(string? kind)=>kind==null
+        ? monitors.Values.Any(slot=>slot.Manual is {IsCompleted:false})
+        : monitors.TryGetValue(kind,out var slot)&&slot.Manual is {IsCompleted:false};
+    public string? CheckError(string kind)=>monitors.GetValueOrDefault(kind)?.Error;
+    TaskCompletionSource<bool>? windowsFinished;
+    public DateTime? LastCheckedAt(string kind)=>monitors.GetValueOrDefault(kind)?.CheckedAt?.ToLocalTime();
     public event Action? Changed;
     public event Action? WindowsChanged;
     public JsonElement WindowPanel { get; private set; }=JsonDocument.Parse("{\"windows\":[],\"requests\":[],\"confirmations\":[]}").RootElement.Clone();
     readonly string helpers,manifest;
-    readonly Dispatcher dispatcher=Dispatcher.CurrentDispatcher;
     readonly string? runtime;
     readonly Func<string,string[],Task<JsonElement>>? commandRunner;
     readonly bool monitoring;
+    readonly StatusWorker snapshotWorker,windowWorker;
+    readonly Dictionary<string,StatusWorker> statusWorkers;
     readonly DispatcherTimer timer;
     readonly DispatcherTimer windowsTimer;
     bool checkingWindows;
-    bool windowsChecked,refreshAgain;
+    bool windowsChecked;
     DateTime windowCheckAt;
     readonly CancellationTokenSource stop=new();
     readonly Dictionary<string,DateTime> activationAttempts=new();
-    public RuntimeHost(string root,string[] args,bool start=true,Func<string,string[],Task<JsonElement>>? commandRunner=null,HttpClient? updateClient=null) {
+    public RuntimeHost(string root,string[] args,bool start=true,Func<string,string[],Task<JsonElement>>? commandRunner=null,HttpClient? updateClient=null,TimeProvider? clock=null) {
         this.commandRunner=commandRunner;
+        this.clock=clock??TimeProvider.System;
         Root=root;monitoring=start;
         Updates=new UpdateController(root,updateClient);
         using var release=Assembly.GetExecutingAssembly().GetManifestResourceStream("CadToolkitSetup.release.json")!;
@@ -57,12 +72,20 @@ public sealed class RuntimeHost : IDisposable
         using(var input=assembly.GetManifestResourceStream("CadToolkitSetup.sources.json")!)using(var output=File.Create(manifest))input.CopyTo(output);
         SourceManifest=JsonDocument.Parse(File.ReadAllText(manifest)).RootElement.Clone();
         runtime=args.FirstOrDefault(a=>a.StartsWith("--runtime="))?[10..];
-        timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(10)};timer.Tick+=async(_,_)=>await Refresh();if(start)timer.Start();
+        ProcessStartInfo WorkerStart(){
+            var info=new ProcessStartInfo(Python()??throw new InvalidOperationException("請先完成 MCP 元件安裝。"));
+            foreach(var arg in new[]{"-X","utf8",Path.Combine(helpers,"runtime.py"),"worker","--root",Root,"--manifest",manifest})info.ArgumentList.Add(arg);
+            return info;
+        }
+        statusWorkers=monitors.Keys.ToDictionary(kind=>kind,_=>new StatusWorker(WorkerStart));
+        snapshotWorker=new StatusWorker(WorkerStart);windowWorker=new StatusWorker(WorkerStart);
+        timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(10)};
+        timer.Tick+=async(_,_)=>await Task.WhenAll(RefreshDue(),RefreshHistory());if(start)timer.Start();
         windowsTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};windowsTimer.Tick+=async(_,_)=>await RefreshWindows();if(start)windowsTimer.Start();
     }
     public IEnumerable<JsonElement> Rows=>Snapshot.TryGetProperty("rows",out var rows)?rows.EnumerateArray().Select(LiveRow):Enumerable.Empty<JsonElement>();
     public IEnumerable<JsonElement> History=>Snapshot.TryGetProperty("history",out var rows)?rows.EnumerateArray():Enumerable.Empty<JsonElement>();
-    public bool HasFreshWindows=>windowsChecked&&(DateTime.UtcNow-windowCheckAt).TotalSeconds<8;
+    public bool HasFreshWindows=>windowsChecked&&(Now-windowCheckAt).TotalSeconds<8;
     public IEnumerable<JsonElement> Windows=>HasFreshWindows&&WindowPanel.TryGetProperty("windows",out var rows)?rows.EnumerateArray():Enumerable.Empty<JsonElement>();
     static string FrameKey(JsonElement w)=>string.Join("/",new[]{"pid","hwnd","processStart","instance_id"}.Select(k=>ExperienceState.Text(w,k)));
     JsonElement LiveRow(JsonElement row){
@@ -71,30 +94,53 @@ public sealed class RuntimeHost : IDisposable
         if(kind=="autocad"&&WindowPanel.TryGetProperty("autocad_recovery",out var recovery)&&recovery.TryGetProperty("recovery",out var pending)&&pending.ValueKind==JsonValueKind.Object){
             var interrupted=JsonNode.Parse(row.GetRawText())!.AsObject();interrupted["code"]="RECOVERY_REQUIRED";return JsonSerializer.SerializeToElement(interrupted);
         }
-        if(!ExperienceState.Names.ContainsKey(kind))return row;
-        if(IsManualCheck&&(CheckingKind==null||CheckingKind==kind))liveCode="CHECKING";
-        else if(CheckError!=null)liveCode="CHECK_FAILED";
+        if(!monitors.TryGetValue(kind,out var slot))return row;
+        if(IsManuallyChecking(kind))liveCode="CHECKING";
+        else if(slot.Error!=null)liveCode="CHECK_FAILED";
         else if(!HasFreshWindows)liveCode="CHECKING";
         else{
             var frames=Windows.Where(w=>ExperienceState.Text(w,"kind")==kind).ToArray();
             if(frames.Length==0){
                 var processes=ExperienceState.ProcessNames(kind).SelectMany(Process.GetProcessesByName).ToArray();bool background=processes.Length>0;foreach(var process in processes)process.Dispose();liveCode=background?"BACKGROUND_ONLY":"CAD_NOT_RUNNING";
             }
-            else if(code=="READY"){
+            else if(code is "READY" or "BRIDGE_OBSERVED"){
                 var verified=row.TryGetProperty("verified_windows",out var proof)&&proof.ValueKind==JsonValueKind.Array?proof.EnumerateArray().Select(FrameKey).ToHashSet():new HashSet<string>();
-                if(!frames.Any(w=>verified.Contains(FrameKey(w))))liveCode="CHECKING";
+                if(Now>=slot.Expires||!frames.Any(w=>verified.Contains(FrameKey(w))))liveCode="CHECKING";
             }
             else if(code is "CAD_NOT_RUNNING" or "BACKGROUND_ONLY")liveCode="CHECKING";
         }
         if(liveCode==null)return row;
         var value=JsonNode.Parse(row.GetRawText())!.AsObject();value["code"]=liveCode;value["document"]=null;return JsonSerializer.SerializeToElement(value);
     }
+    static string WindowContext(JsonElement panel,string kind){
+        if(!panel.TryGetProperty("windows",out var windows))return "";
+        var frames=windows.EnumerateArray().Where(w=>ExperienceState.Text(w,"kind")==kind);
+        string signature=string.Join("|",frames.Select(w=>{
+            if(kind=="rhino")return FrameKey(w)+"/"+ExperienceState.Text(w,"document_serial")+"/"+ExperienceState.Text(w,"document_epoch");
+            if(kind=="autocad")return FrameKey(w);
+            string title=ExperienceState.Text(w,"title");
+            int end=title.IndexOf("] ",StringComparison.Ordinal);
+            if(title.StartsWith("[MCP Toolkit: ",StringComparison.Ordinal)&&end>=0)title=title[(end+2)..];
+            return FrameKey(w)+"/"+title;
+        }).Order(StringComparer.Ordinal));
+        return signature;
+    }
     public void ApplyWindowSnapshot(JsonElement next){
-        var before=Windows.Select(w=>ExperienceState.Text(w,"window_id")).Order().ToArray();bool wasFresh=HasFreshWindows;
-        bool changed=next.GetRawText()!=WindowPanel.GetRawText();WindowPanel=next.Clone();windowsChecked=true;windowCheckAt=DateTime.UtcNow;
-        var after=Windows.Select(w=>ExperienceState.Text(w,"window_id")).Order().ToArray();
+        bool wasFresh=HasFreshWindows,changed=next.GetRawText()!=WindowPanel.GetRawText();
+        foreach(var (kind,slot) in monitors){
+            bool contextChanged=WindowContext(WindowPanel,kind)!=WindowContext(next,kind);
+            if(kind=="autocad"&&next.TryGetProperty("autocad_recovery",out var recovery)&&
+                ExperienceState.Text(recovery,"code")!="DESKTOP_BUSY_OTHER_CLIENT"){
+                string token=ExperienceState.Text(recovery,"target_token");
+                contextChanged|=slot.DocumentToken!=token;
+                slot.DocumentToken=token;
+            }
+            if(!contextChanged)continue;
+            slot.Revision++;slot.Due=slot.Expires=DateTime.MinValue;slot.Failures=0;slot.Error=null;
+        }
+        WindowPanel=next.Clone();windowsChecked=true;windowCheckAt=Now;
         if(changed||!wasFresh){WindowsChanged?.Invoke();Changed?.Invoke();}
-        if(monitoring&&!before.SequenceEqual(after)){if(IsChecking)refreshAgain=true;else _=Refresh();}
+        if(monitoring)_=RefreshDue();
     }
     public async Task RefreshWindows() {
         if(stop.IsCancellationRequested)return;
@@ -123,6 +169,10 @@ public sealed class RuntimeHost : IDisposable
     }
     public async Task<JsonElement> Run(string action,params string[] arguments) {
         if(commandRunner!=null)return await commandRunner(action,arguments);
+        if(action is "windows" or "snapshot" or "history" or "status"){
+            var worker=action=="status"?statusWorkers[arguments[0]]:action=="windows"?windowWorker:snapshotWorker;
+            return await worker.Run(action,arguments,stop.Token);
+        }
         string python=Python()??throw new InvalidOperationException("請先完成 MCP 元件安裝，程式會自動準備所需環境。");
         var start=new ProcessStartInfo(python){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=System.Text.Encoding.UTF8,StandardErrorEncoding=System.Text.Encoding.UTF8};
         foreach(var arg in new[]{"-X","utf8",Path.Combine(helpers,"runtime.py"),action,"--root",Root,"--manifest",manifest}.Concat(arguments))start.ArgumentList.Add(arg);
@@ -133,36 +183,134 @@ public sealed class RuntimeHost : IDisposable
         if(process.ExitCode!=0){string message="無法完成這次要求，請重新檢查或到「MCP 管理」修復元件。";try{using var failure=JsonDocument.Parse(text);if(failure.RootElement.TryGetProperty("error",out var value)&&value.ValueKind==JsonValueKind.String)message=value.GetString()!;}catch(JsonException){}throw new InvalidOperationException(message);}
         return JsonDocument.Parse(text).RootElement.Clone();
     }
-    public Task Recheck(string? kind=null){
-        if(kind==null)activationAttempts.Clear();else activationAttempts.Remove(kind);
-        if(!IsChecking)return Refresh(true,kind);
-        Message="已排入重新檢查，正在等待目前檢查完成…";Changed?.Invoke();
-        if(queuedRecheck==null||queuedRecheck.IsCompleted)queuedRecheck=RecheckAfter(checkFinished?.Task??Task.CompletedTask,kind);
-        return queuedRecheck;
+    public Task Recheck(string? kind=null)=>Task.WhenAll(monitors.Keys.Where(id=>kind==null||id==kind).Select(id=>QueueManual(id,monitors[id])));
+    Task QueueManual(string kind,MonitorSlot slot){
+        if(stop.IsCancellationRequested)return Task.CompletedTask;
+        if(slot.Manual is {IsCompleted:false})return slot.Manual;
+        var previous=slot.Running;
+        var request=slot.Manual=RunManual(kind,slot,previous);
+        Message=(previous is {IsCompleted:false}?"已排入重新檢查 ":"正在重新檢查 ")+ExperienceState.Names[kind]+"…";
+        Changed?.Invoke();
+        return request;
     }
-    async Task RecheckAfter(Task previous,string? kind){await previous;if(!stop.IsCancellationRequested)await Refresh(true,kind);}
-    public async Task Refresh(bool manual=false,string? targetKind=null) {
-        if(IsChecking||stop.IsCancellationRequested)return;
-        IsChecking=true;IsManualCheck=manual;CheckingKind=targetKind;
-        var finished=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);checkFinished=finished;
-        Message=manual?"正在重新檢查 "+(targetKind==null?"所有 MCP":ExperienceState.Names.GetValueOrDefault(targetKind,targetKind))+"…":"正在檢查 MCP 連線…";Changed?.Invoke();
-        try {
-            if(manual){await RefreshWindows();refreshAgain=false;}
-            var next=await Run("snapshot");if(!next.TryGetProperty("rows",out var nextRows)||nextRows.ValueKind!=JsonValueKind.Array)throw new InvalidOperationException("診斷結果不完整，請重試檢查。");
-            Snapshot=next;CheckError=null;Message="背景監控中 · "+DateTime.Now.ToString("HH:mm:ss");
-            bool activated=false;
-            foreach(var row in Snapshot.GetProperty("rows").EnumerateArray().Where(r=>ExperienceState.Flag(r,"pending")&&ExperienceState.Text(r,"code")=="NOT_ENABLED"&&(!manual||targetKind==null||ExperienceState.Text(r,"id")==targetKind)).ToArray()){
-                string kind=ExperienceState.Text(row,"id");if(activationAttempts.TryGetValue(kind,out var last)&&(DateTime.Now-last).TotalMinutes<1)continue;
-                activationAttempts[kind]=DateTime.Now;Message="正在完成 "+ExperienceState.Names[kind]+" 自動連線…";Changed?.Invoke();
-                try{var service=new ToolkitService(Root){Token=stop.Token};await service.Engine("activate",[kind]);activated=true;Message=ExperienceState.Names[kind]+" 已啟用，請在 Codex 開啟新對話。";}
-                catch(Exception){Message=ExperienceState.Names[kind]+" 等待完成連線，可從MCP 管理頁修復。";}
-            }
-            if(activated)Snapshot=await Run("snapshot");
-            foreach(var row in Rows)checkedAt[ExperienceState.Text(row,"id")]=DateTime.Now;
-            if(manual&&!activated)Message="已完成重新檢查 · "+DateTime.Now.ToString("HH:mm:ss");
+    async Task RunManual(string kind,MonitorSlot slot,Task? previous){
+        await Task.Yield();
+        try{
+            if(previous!=null)await previous;
+            if(stop.IsCancellationRequested)return;
+            activationAttempts.Remove(kind);
+            await RefreshWindows();
+            if(!stop.IsCancellationRequested)await Check(kind,slot,true);
+        }finally{
+            slot.Manual=null;
+            if(!stop.IsCancellationRequested)Changed?.Invoke();
         }
-        catch(Exception ex){CheckError=ex.Message;Message="檢查未完成："+ex.Message;}
-        finally{IsChecking=false;IsManualCheck=false;CheckingKind=null;Changed?.Invoke();finished.TrySetResult(true);if(refreshAgain&&!stop.IsCancellationRequested){refreshAgain=false;if(queuedRecheck==null||queuedRecheck.IsCompleted)_=Refresh();}}
     }
-    public void Dispose(){timer.Stop();windowsTimer.Stop();Updates.Dispose();stop.Cancel();stop.Dispose();}
+    public Task Refresh(){
+        var statuses=RefreshStatuses(true);
+        if(!statuses.IsCompleted&&!IsManualCheck){
+            Message="正在檢查 MCP 連線…";
+            Changed?.Invoke();
+        }
+        return Task.WhenAll(statuses,RefreshHistory());
+    }
+    public Task RefreshDue(){
+        bool expired=false;
+        foreach(var slot in monitors.Values){
+            if(slot.Expires==DateTime.MinValue||Now<slot.Expires)continue;
+            slot.Expires=DateTime.MinValue;expired=true;
+        }
+        if(expired&&!stop.IsCancellationRequested)Changed?.Invoke();
+        return RefreshStatuses(false);
+    }
+    Task RefreshStatuses(bool force){
+        if(stop.IsCancellationRequested)return Task.CompletedTask;
+        foreach(var (kind,slot) in monitors){
+            if(slot.Manual is {IsCompleted:false}||slot.Running is {IsCompleted:false})continue;
+            if(force||Now>=slot.Due)slot.Running=Check(kind,slot,false);
+        }
+        return Task.WhenAll(monitors.Values.Select(slot=>slot.Running??Task.CompletedTask));
+    }
+    async Task Check(string kind,MonitorSlot slot,bool manual){
+        int revision=slot.Revision;
+        string mode=manual?"manual":"background";
+        try{
+            var row=await Run("status",kind,mode);
+            if(stop.IsCancellationRequested||revision!=slot.Revision)return;
+            if(ExperienceState.Text(row,"id")!=kind||ExperienceState.Text(row,"code").Length==0)
+                throw new InvalidDataException("診斷結果不完整，請重新檢查。");
+            if(manual)slot.Failures=0;
+            SaveRow(kind,row,slot);
+            if(ExperienceState.Flag(row,"pending")&&ExperienceState.Text(row,"code")=="NOT_ENABLED"&&(manual||kind!="autocad")){
+                await activationGate.WaitAsync(stop.Token);
+                try{
+                    if(revision!=slot.Revision)return;
+                    if(!activationAttempts.TryGetValue(kind,out var last)||(Now-last).TotalMinutes>=1){
+                        activationAttempts[kind]=Now;
+                        var service=new ToolkitService(Root){Token=stop.Token};
+                        await service.Engine("activate",[kind]);
+                        var activated=await Run("status",kind,mode);
+                        if(!stop.IsCancellationRequested&&revision==slot.Revision)SaveRow(kind,activated,slot);
+                        Message=ExperienceState.Names[kind]+" 已啟用，請在 Codex 開啟新對話。";
+                    }
+                }catch(Exception) when(!stop.IsCancellationRequested){
+                    Message=ExperienceState.Names[kind]+" 等待完成連線，可從 MCP 管理頁修復。";
+                }finally{activationGate.Release();}
+            }else if(manual||!IsManualCheck){
+                Message=(manual?"已完成重新檢查 "+ExperienceState.Names[kind]:"背景監控中")+" · "+Now.ToLocalTime().ToString("HH:mm:ss");
+            }
+        }catch(Exception ex) when(!stop.IsCancellationRequested){
+            if(revision!=slot.Revision)return;
+            slot.Error=ex.Message;slot.CheckedAt=Now;Schedule(slot,"CHECK_FAILED");
+            if(manual||!IsManualCheck)Message=ExperienceState.Names[kind]+" 檢查未完成："+ex.Message;
+        }catch(OperationCanceledException) when(stop.IsCancellationRequested){
+        }finally{
+            if(!stop.IsCancellationRequested)Changed?.Invoke();
+        }
+    }
+    void SaveRow(string kind,JsonElement row,MonitorSlot slot){
+        var current=Snapshot.GetProperty("rows").EnumerateArray().ToDictionary(r=>ExperienceState.Text(r,"id"));
+        current[kind]=row;
+        Snapshot=JsonSerializer.SerializeToElement(new{rows=monitors.Keys.Where(current.ContainsKey).Select(id=>current[id]),history=History.ToArray()});
+        slot.CheckedAt=Now;slot.Error=null;Schedule(slot,ExperienceState.Text(row,"code"));Changed?.Invoke();
+    }
+    void Schedule(MonitorSlot slot,string code){
+        int seconds;
+        switch(code){
+            case "READY":
+                slot.Failures=0;seconds=30;break;
+            case "BRIDGE_OBSERVED":
+                slot.Failures=0;seconds=10;break;
+            case "NOT_INSTALLED":case "CAD_NOT_RUNNING":case "BACKGROUND_ONLY":
+                slot.Failures=0;seconds=60;break;
+            default:
+                slot.Failures=Math.Min(slot.Failures+1,5);
+                seconds=Math.Min(120,10*(1<<(slot.Failures-1)));break;
+        }
+        slot.Due=Now.AddSeconds(seconds);
+        slot.Expires=slot.Due.AddSeconds(12);
+    }
+    Task? historyRefresh;
+    public async Task RefreshHistory(bool afterClear=false){
+        if(historyRefresh is {IsCompleted:false}){
+            await historyRefresh;
+            if(!afterClear)return;
+        }
+        await (historyRefresh=ReadHistory());
+    }
+    async Task ReadHistory(){
+        if(stop.IsCancellationRequested)return;
+        try{
+            var history=await Run("history");
+            if(stop.IsCancellationRequested||history.ValueKind!=JsonValueKind.Array)return;
+            if(Snapshot.TryGetProperty("history",out var old)&&old.GetRawText()==history.GetRawText())return;
+            Snapshot=JsonSerializer.SerializeToElement(new{rows=Snapshot.GetProperty("rows"),history});
+            Changed?.Invoke();
+        }catch(Exception){/* Keep the last readable history independent of health. */}
+    }
+    public void Dispose(){
+        timer.Stop();windowsTimer.Stop();Updates.Dispose();stop.Cancel();
+        foreach(var worker in statusWorkers.Values)worker.Dispose();
+        snapshotWorker.Dispose();windowWorker.Dispose();stop.Dispose();
+    }
 }
