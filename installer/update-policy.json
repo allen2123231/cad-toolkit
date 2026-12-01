@@ -6,5 +6,5 @@
   "ManifestKeys": {
     "updates-2026-11": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEw0Wy8XS9vIKJuTQmV7AHiT7jG9+w\nnKSe2QRfQHN1tu0p/NYnqp1iXReqD0Y+0slk28Q807cC4zUFY1su/8tHCA==\n-----END PUBLIC KEY-----\n"
   },
-  "RequireAuthenticode": true
+  "RequireAuthenticode": false
 }

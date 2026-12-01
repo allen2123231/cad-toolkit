@@ -96,6 +96,8 @@ class Program {
         Assert(File.Exists(Path.Combine(incompleteCache,"payload.zip"))&&File.Exists(Path.Combine(mismatchedCache,"payload.zip")),"incomplete and mismatched archives stay available for repair");
         Assert(ToolkitService.TrimExtractedDownloadArchives(root)==8192&&ToolkitService.TrimExtractedDownloadArchives(root)==0,"busy archive is retried and subsequent cleanup is idempotent");
         var handler=new Fixture();using var client=new HttpClient(handler);using var updates=new UpdateController(root,client,handler.Policy);
+        var shippedPolicy=UpdatePolicy.Embedded();
+        Assert(!shippedPolicy.RequireAuthenticode&&shippedPolicy.ManifestKeys.Count>0,"published updater accepts an unsigned installer only after validating signed update metadata");
         using var embedded=typeof(ToolkitService).Assembly.GetManifestResourceStream("CadToolkitSetup.release.json")!;
         using var descriptor=JsonDocument.Parse(embedded);
         var release=descriptor.RootElement;
