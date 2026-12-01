@@ -35,6 +35,41 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.manager.state['active'],{'inventor':'new'})
         self.assertEqual(self.manager.state['previous'],{'inventor':'old'})
         self.assertEqual((self.manager.root/'ui-state.json').read_text(),'{"custom":"kept"}')
+    def test_update_keeps_removed_autocad_and_pending_inventor(self):
+        root = self.manager.root
+        old = root / 'versions' / 'shared-old'
+        python = old / 'envs' / 'autocad' / 'Scripts' / 'python.exe'
+        python.parent.mkdir(parents=True)
+        python.write_bytes(b'fixture')
+        atomic_json(old / 'ready.json', {'selected':['autocad','inventor','rhino']})
+        self.manager.state.update(active={'rhino':str(old)}, prepared={'inventor':str(old)},
+                                  candidate={'path':str(old),'selected':['autocad']},
+                                  removed_components=['autocad'], auto_enable_pending=['inventor'])
+        self.manager.save()
+        doc = self.manager.config.load()
+        doc['plugins']['cad-toolkit@cad-toolkit-local']['mcp_servers'] = {
+            'autocad':{'enabled':False}, 'inventor':{'enabled':False}, 'rhino':{'enabled':True}}
+        self.manager.config.save(doc)
+        policy = self.manager.config.load().unwrap()
+        new = str(root / 'versions' / 'shared-new')
+
+        def prepare(payload, selected, defer_plugin):
+            self.assertTrue(defer_plugin)
+            self.assertEqual(set(selected), {'rhino','inventor'})
+            self.manager.state['candidate'] = {'path':new,'selected':selected}
+            self.manager.state['prepared'] = {component:new for component in selected}
+
+        with patch('manager.processes', return_value=[]), patch.object(self.manager, 'install', side_effect=prepare), \
+             patch.object(self.manager, 'configure_rhino'), patch.object(self.manager, 'register_plugin') as register:
+            with self.assertRaisesRegex(RuntimeError, '沿用目前已安裝的 MCP 清單'):
+                self.manager.update('payload', ['autocad','inventor','rhino'])
+            self.manager.update('payload', ['inventor','rhino'])
+        register.assert_called_once_with({'rhino':new}, new, {'rhino'})
+        self.assertEqual(self.manager.state['active'], {'rhino':new})
+        self.assertEqual(self.manager.state['auto_enable_pending'], ['inventor'])
+        self.assertEqual(self.manager.state['removed_components'], ['autocad'])
+        self.assertEqual(self.manager.prepared(), {'rhino':new,'inventor':new})
+        self.assertEqual(self.manager.config.load().unwrap(), policy)
     def test_failure_rolls_back_active_state_and_policy(self):
         state=copy.deepcopy(self.manager.state);config=self.manager.config.load().unwrap()
         with patch('manager.processes',return_value=[]),patch.object(self.manager,'install',side_effect=self.prepare),patch.object(self.manager,'register_plugin',side_effect=RuntimeError('fixture failure')):
@@ -70,6 +105,15 @@ class ComponentRemovalTests(unittest.TestCase):
     def tearDown(self):
         for mock in (self.autocad,self.rhino,self.plugin,self.process,self.env):mock.stop()
         self.temp.cleanup()
+    def test_reinstalling_autocad_restores_it_to_the_upgrade_inventory(self):
+        self.manager.remove_component(['autocad'])
+        self.assertEqual(set(self.manager.prepared()), {'inventor','rhino'})
+
+        new_autocad_target = self.manager.root / 'versions' / 'reinstalled-autocad'
+        self.manager.record_prepared('autocad', new_autocad_target)
+
+        self.assertNotIn('autocad', self.manager.state['removed_components'])
+        self.assertEqual(self.manager.prepared(), {**self.mapping,'autocad':str(new_autocad_target)})
     def test_single_removal_preserves_others_and_excludes_cached_recovery(self):
         self.manager.remove_component(['rhino'])
         self.assertEqual(set(self.manager.prepared()),{'autocad','inventor'})

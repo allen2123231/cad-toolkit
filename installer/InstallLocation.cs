@@ -24,7 +24,11 @@ public static class InstallLocation
                 }catch(System.ComponentModel.Win32Exception){process.Dispose();}
             }
             // Only the Toolkit GUI is restarted. CAD and stdio MCP processes stay alive.
-            foreach(var process in candidates)try{process.Kill();process.WaitForExit(5000);}catch(InvalidOperationException){}
+            foreach(var process in candidates){
+                try{process.Kill();}
+                catch(InvalidOperationException) when(process.HasExited){}
+                if(!process.WaitForExit(5000))throw new InvalidOperationException("舊版 MCP Toolkit 尚未關閉，請先結束它再重試更新。");
+            }
         }finally{foreach(var process in candidates)process.Dispose();}
     }
     public static string DefaultPath=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"McpToolkit");

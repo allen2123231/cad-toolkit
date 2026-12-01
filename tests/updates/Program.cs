@@ -42,7 +42,7 @@ class Program {
         string root=Path.Combine(Path.GetTempPath(),"McpToolkit-feedback-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);
         File.WriteAllText(Path.Combine(root,"state.json"),"""{"active":{"rhino":"fixture"}}""");
         Fixture.Payload=new byte[64*1024*1024];Fixture.Setup=new byte[32*1024*1024];
-        var fixture=new Fixture();using var client=new HttpClient(fixture);using var controller=new UpdateController(root,client,fixture.Policy);controller.ApplicationBlocker=_=>null;controller.LaunchInstaller+=_=>{};
+        var fixture=new Fixture();using var client=new HttpClient(fixture);using var controller=new UpdateController(root,client,fixture.Policy);controller.Preferences.Beta=true;controller.ApplicationBlocker=_=>null;controller.LaunchInstaller+=_=>{};
         await controller.Check(true);int changes=0;var messages=new List<string>();controller.Changed+=()=>{changes++;messages.Add(controller.Message);};await controller.Apply();
         var failures=new List<string>();if(changes>35)failures.Add($"Each download chunk rebuilds the manager: {changes} UI events for 96 MB");
         if(!messages.Any(m=>m.Contains("安裝套件"))||!messages.Any(m=>m.Contains("安裝程式")))failures.Add("Download feedback cannot distinguish payload and installer");
@@ -72,6 +72,8 @@ class Program {
             string target=Path.Combine(root,"versions","legacy-"+kind),python=Path.Combine(target,"envs",kind,"Scripts","python.exe");Directory.CreateDirectory(Path.GetDirectoryName(python)!);File.WriteAllText(python,"fixture");File.WriteAllText(Path.Combine(target,"ready.json"),JsonSerializer.Serialize(new{selected=new[]{kind}}));
         }
         Assert(UpdateController.Components(root).SequenceEqual(new[]{"autocad","inventor","rhino"}),"update recovers installed components omitted by old single-component state");
+        File.WriteAllText(Path.Combine(root,"state.json"),"""{"active":{"rhino":"old-target"},"prepared":{"inventor":"prepared-target"},"candidate":{"selected":["autocad"]},"removed_components":["autocad"]}""");
+        Assert(UpdateController.Components(root).SequenceEqual(new[]{"inventor","rhino"}),"update excludes removed AutoCAD even when candidate and historical files still reference it");
         string CreateDownload(string version, char digest, bool extracted, char? marker = null){
             string cache=Path.Combine(root,"downloads",version+"-"+new string(digest,12));
             string payload=Path.Combine(cache,"payload");
@@ -108,6 +110,7 @@ class Program {
         var cacheReader=new ToolkitService(root,client,handler.Policy);
         Assert(await cacheReader.Payload()==expanded&&handler.Requests==0,"installer reuses extracted payload offline");
         Assert(!File.Exists(Path.Combine(currentCache,"payload.zip")),"normal installer entry trims duplicate ZIP");
+        updates.Preferences.Beta=true;
         int notifications=0;updates.Notify+=_=>notifications++;
         Assert(updates.Due(DateTimeOffset.UtcNow),"initial automatic check due");await updates.Check();
         Assert(updates.Visible&&updates.Version==handler.Version,"Beta release discovered");Assert(notifications==1,"initial notification");
@@ -120,7 +123,11 @@ class Program {
         updates.Preferences.Beta=false;await updates.Check(true);Assert(updates.Available==null,"stable channel excludes beta");
         updates.Preferences.Beta=true;await updates.Check(true);
         System.Diagnostics.ProcessStartInfo? launched=null;updates.LaunchInstaller+=start=>launched=start;
-        updates.ApplicationBlocker=_=>"save CAD first";await updates.Apply();Assert(launched==null&&updates.Message=="save CAD first","open CAD blocks handoff without forced close");
+        updates.ApplicationBlocker=components=>{
+            Assert(components.SequenceEqual(new[]{"inventor","rhino"}),"one-click update checks only the still-installed CAD applications");
+            return "save CAD first";
+        };
+        await updates.Apply();Assert(launched==null&&updates.Message=="save CAD first","open CAD blocks handoff without forced close");
         updates.ApplicationBlocker=_=>null;handler.Corrupt=true;await updates.Apply();Assert(launched==null,"checksum failure never launches installer");
         Assert(!Directory.EnumerateFiles(root,"*.part",SearchOption.AllDirectories).Any(),"failed downloads clean staging files");
         handler.Corrupt=false;await updates.Apply();Assert(launched!=null,"verified installer handed off");

@@ -100,6 +100,10 @@ public sealed class UpdateController : IDisposable {
                 if(done&&File.Exists(Path.Combine(target,"envs",kind,"Scripts","python.exe")))selected.Add(kind);
             }
         }
+        // Legacy recovery can rediscover an environment the user explicitly removed.
+        if(state.TryGetProperty("removed_components",out var removed)&&removed.ValueKind==JsonValueKind.Array)
+            foreach(var id in removed.EnumerateArray())
+                if(id.ValueKind==JsonValueKind.String&&id.GetString() is string component)selected.Remove(component);
         return selected.Where(ExperienceState.Names.ContainsKey).Order().ToArray();
     }
     public static string? CloseApplications(string[] selected){

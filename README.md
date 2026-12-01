@@ -4,11 +4,11 @@ Windows 右下角的 MCP 管理程式，整合 **Rhino、AutoCAD、Inventor**。
 
 點系統匣圖示查看小型狀態面板，需要時再開完整管理視窗。顯示目前文件、連線方式／端口、MCP 版本、安裝狀態與最近指令。
 
-**0.7.0** 加入 AutoCAD 寫入期間的鍵鼠鎖定與中斷核對，改善 AutoCAD LT 2027 開檔與另存，並清理重複的安裝快取。舊版可從「設定與更新」檢查升級。
+**0.7.1** 修正一鍵升級時誤納已移除 MCP。0.7.0 加入 AutoCAD 寫入期間的鍵鼠鎖定與中斷核對，改善 AutoCAD LT 2027 開檔與另存，並清理重複的安裝快取。舊版 Beta 可從「設定與更新」檢查升級。0.7.0 請依本版說明手動升級。
 
 **Windows 相容性**。本版程式未加 Windows 程式簽章。執行 Smart App Control 或公司程式簽章政策的電腦可能會阻擋安裝或載入部分元件。 [程式簽章說明](docs/windows-signing.md)
 
-**[下載 Windows 安裝程式](https://github.com/allen2123231/cad-toolkit/releases/tag/v0.7.0)** · **[新版內容與舊版升級](docs/release-0.7.0.md)** · **[第一次使用](docs/getting-started.md)**
+**[下載 Windows 安裝程式](https://github.com/allen2123231/cad-toolkit/releases/tag/v0.7.1)** · **[新版內容與舊版升級](docs/release-0.7.1.md)** · **[第一次使用](docs/getting-started.md)**
 
 <img src="docs/images/mcp-install.png" width="620" alt="MCP Toolkit 新安裝介面，實際 WPF 渲染，示範資料">
 
@@ -49,6 +49,6 @@ MCP Toolkit 本身尚未簽章，完整乾淨 Windows 與真人新手驗收尚�
 
 離線安裝可把同版本 `cad-toolkit-payload.zip` 放在 EXE 旁。CAD 授權及帳號登入仍可能需要網路。
 
-[開發文件](docs/development.md) · [本版更新](docs/release-0.7.0.md)
+[開發文件](docs/development.md) · [本版更新](docs/release-0.7.1.md)
 
 三套 MCP 分開維護：[Rhino](https://github.com/allen2123231/rhinomcp) · [AutoCAD](https://github.com/allen2123231/autocad-mcp) · [Inventor](https://github.com/allen2123231/inventor-mcp)。圖示及產品名稱屬各原權利人，必要授權文件隨套件保留。

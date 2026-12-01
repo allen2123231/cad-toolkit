@@ -44,7 +44,7 @@ public sealed class InstallWindow : Window
         Closed+=(_,_)=>heartbeat.Stop();
         Closing+=(_,e)=>{if(busy){e.Cancel=true;status.Text=transaction?"正在完成設定，請等待完成。":"正在安裝，請使用「停止安裝」安全結束。";}};
         SelectPage();
-        if(updating){selected.Clear();foreach(string id in UpdateController.Components(host.Root))selected.Add(id);Loaded+=async(_,_)=>{await Install();if(finished)Close();};}
+        if(updating)Loaded+=async(_,_)=>{await Install();if(finished)Close();};
     }
     void ConfigureService(string root){
         service=new ToolkitService(root);
@@ -76,6 +76,10 @@ public sealed class InstallWindow : Window
     }
     async Task Install(){
         if(busy)return;
+        if(updating){
+            selected.Clear();
+            selected.UnionWith(UpdateController.Components(host.Root));
+        }
         if(selected.Count==0){status.Text="請至少選擇一套 MCP。";return;}
         if(updating&&UpdateController.CloseApplications(selected.ToArray()) is string reason){status.Text=reason;return;}
         if(ExperienceState.Codex()==null){status.Text="請先安裝 Codex，再按安裝重試。";return;}
