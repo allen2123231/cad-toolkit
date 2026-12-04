@@ -21,6 +21,67 @@ public sealed class AutoCadInputLock
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(nint hwnd);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
 
+    [LispFunction("mcp-toolkit-activate-existing-drawing")]
+    public static object ActivateExistingDrawing(ResultBuffer arguments)
+    {
+        if (!ReadArguments(arguments, out string directory, out string id)) return 0;
+        try
+        {
+            var documents = Application.DocumentManager;
+            if (documents.MdiActiveDocument is not Document original
+                || LiveOpenRequest(directory, id) is not JsonElement request
+                || request.GetProperty("params").GetProperty("path").GetString() is not string path
+                || !Path.IsPathFullyQualified(path)) return 0;
+
+            foreach (Document target in documents)
+            {
+                if (target == original || !Path.IsPathFullyQualified(target.Name)
+                    || !string.Equals(Path.GetFullPath(target.Name), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Leaving the originating LISP command lets AutoCAD activate
+                // the target from application context, even in a second process.
+                Application.Idle += Activate;
+                return 1;
+
+                void Activate(object? sender, EventArgs args)
+                {
+                    Application.Idle -= Activate;
+                    try
+                    {
+                        if (documents.MdiActiveDocument != original
+                            || !string.IsNullOrEmpty(original.CommandInProgress)
+                            || !IsWindowEnabled(Application.MainWindow.Handle)
+                            || LiveOpenRequest(directory, id) is null) return;
+
+                        foreach (Document open in documents)
+                        {
+                            if (open != target) continue;
+                            if (string.IsNullOrEmpty(open.CommandInProgress))
+                                documents.MdiActiveDocument = open;
+                            break;
+                        }
+                    }
+                    catch (System.Exception) { } // Python must still verify the actual active path.
+                }
+            }
+        }
+        catch (System.Exception) { }
+        return 0;
+    }
+
+    static JsonElement? LiveOpenRequest(string directory, string id)
+    {
+        if (File.Exists(Path.Combine(directory, "toolkit-recovery.json"))
+            || File.Exists(Path.Combine(directory, $"toolkit-revoked-{id}.json"))
+            || ReadPending(directory, id) is not JsonElement request
+            || request.GetProperty("command").GetString() != "drawing-open"
+            || !request.TryGetProperty("toolkit_open_deadline", out var deadline)
+            || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0 >= deadline.GetDouble())
+            return null;
+        return request;
+    }
+
     [LispFunction("mcp-toolkit-input-lock-begin")]
     public static object Begin(ResultBuffer arguments)
     {

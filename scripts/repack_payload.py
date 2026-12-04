@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT / "engine"))
 from common import atomic_json, read_json, sha256
 from release_policy import asset_url
 from build_payload import build_autocad_input_lock
+from autocad_setup import build_protected_dispatcher
 payload = ROOT / ".build/payload"
 for folder in ("engine", "plugins", "docs"):
     shutil.copytree(ROOT / folder, payload / folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
@@ -23,6 +24,8 @@ manifest['version'] = sources['version']
 for component, spec in sources['components'].items():
     manifest['components'][component]['package_version'] = spec.get('package_version')
 build_autocad_input_lock(os.environ.get('MCP_TOOLKIT_DOTNET', 'dotnet'), payload / 'cad/autocad')
+build_protected_dispatcher(payload / "cad/autocad/mcp_dispatch.lsp", ROOT / "engine",
+                           payload / "cad/autocad-protected/mcp_dispatch.lsp")
 manifest["files"] = {p.relative_to(payload).as_posix(): sha256(p) for p in sorted(payload.rglob("*"))
                      if p.is_file() and p.name != "bundle.json" and "__pycache__" not in p.parts}
 atomic_json(payload / "bundle.json", manifest)

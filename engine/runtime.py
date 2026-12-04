@@ -275,7 +275,7 @@ def row(kind, source, pids, root, manifest, choices, frames=None, background=Fal
         if kind=='autocad':
             from autocad_channel import local_channel
             channel=local_channel(root)
-            recovery=channel.state()
+            recovery=channel.snapshot()
             if recovery.get('recovery'):
                 info.update(code='RECOVERY_REQUIRED',recovery=recovery,
                             read_available=recovery.get('read_available',False),write_available=False,
@@ -419,11 +419,12 @@ def snapshot(root, config, manifest):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["worker", "row-worker", "snapshot", "row", "clear-history", "windows", "rename-window", "locate-window", "bind-window", "cancel-binding", "release-binding", "confirm-document", "clear-window-titles", "open-cad", "application-state", "prepare-autocad-recovery", "confirm-autocad-recovery"])
+    parser.add_argument("action", choices=["worker", "row-worker", "snapshot", "row", "clear-history", "windows", "rename-window", "locate-window", "bind-window", "cancel-binding", "release-binding", "confirm-document", "clear-window-titles", "open-cad", "application-state", "autocad-recovery-state", "prepare-autocad-recovery", "confirm-autocad-recovery"])
     parser.add_argument("--root", required=True)
     parser.add_argument("--config", default=str(Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "config.toml"))
     parser.add_argument("--manifest")
     parser.add_argument("--kind", choices=list(NAMES))
+    parser.add_argument("--product", choices=["AutoCAD", "AutoCAD LT"])
     parser.add_argument("--pid", type=int)
     parser.add_argument("--window-id")
     parser.add_argument("--request-id")
@@ -471,7 +472,12 @@ def main(argv=None):
     elif args.action == "windows":
         value = window_scan.refresh(args.root, names=True)
         from autocad_channel import local_channel
-        value['autocad_recovery']=local_channel(args.root).state()
+        value['autocad_recovery']=local_channel(args.root).snapshot()
+        from cad_launch import product_status
+        value['autocad_products']=product_status(args.root,value['windows'])
+    elif args.action == 'autocad-recovery-state':
+        from autocad_channel import local_channel
+        value=local_channel(args.root).state()
     elif args.action == 'confirm-autocad-recovery':
         from autocad_channel import local_channel
         value=local_channel(args.root).confirm(args.request_id,args.target_token)
@@ -487,7 +493,7 @@ def main(argv=None):
     elif args.action in ("open-cad","application-state"):
         from cad_launch import ensure_started, wait_for_application
         if not args.kind: raise ValueError("請指定要開啟的軟體。")
-        value = ensure_started(args.root,args.kind) if args.action=="open-cad" else wait_for_application(args.root,args.kind,args.wait_seconds)
+        value = ensure_started(args.root,args.kind,args.product) if args.action=="open-cad" else wait_for_application(args.root,args.kind,args.wait_seconds,args.product)
     else:
         store = Store(args.root)
         panel = window_scan.refresh(args.root)

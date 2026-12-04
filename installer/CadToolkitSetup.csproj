@@ -12,7 +12,7 @@
     <Product>MCP Toolkit</Product>
     <Company>allen2123231</Company>
     <Description>MCP Toolkit for Rhino, AutoCAD and Inventor</Description>
-    <Version>0.7.1</Version>
+    <Version>0.7.2</Version>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
@@ -21,6 +21,13 @@
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>none</DebugType>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../.build/payload/cad/autocad-protected/mcp_dispatch.lsp" LogicalName="CadToolkitSetup.autocad.mcp_dispatch.lsp" Condition="Exists('../.build/payload/cad/autocad-protected/mcp_dispatch.lsp')" />
+    <EmbeddedResource Include="../.build/payload/cad/autocad/McpToolkit.AutoCAD.InputLock.dll;../.build/payload/cad/autocad/attribute_tools.lsp;../.build/payload/cad/autocad/revision_tools.lsp" LogicalName="CadToolkitSetup.autocad.%(Filename)%(Extension)" Condition="Exists('../.build/payload/cad/autocad/McpToolkit.AutoCAD.InputLock.dll')" />
+  </ItemGroup>
+  <Target Name="RequireAutoCadBridgeAssets" BeforeTargets="Publish" Condition="!Exists('../.build/payload/cad/autocad-protected/mcp_dispatch.lsp') Or !Exists('../.build/payload/cad/autocad/McpToolkit.AutoCAD.InputLock.dll')">
+    <Error Text="Build or repack the CAD Toolkit payload before publishing the installer." />
+  </Target>
   <ItemGroup><PackageReference Include="Markdig" Version="1.6.0" /></ItemGroup>
   <ItemGroup><EmbeddedResource Include="update-policy.json" LogicalName="CadToolkitSetup.update-policy.json" /></ItemGroup>
   <ItemGroup><EmbeddedResource Include="../docs/third-party/Markdig-LICENSE.txt" LogicalName="CadToolkitSetup.Markdig-LICENSE.txt" /></ItemGroup>

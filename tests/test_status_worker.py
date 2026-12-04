@@ -64,7 +64,7 @@ class StatusWorkerTests(unittest.TestCase):
                   patch.object(runtime, "native", side_effect=AssertionError("unexpected COM call")) as native,
                   patch.object(runtime, "probe", side_effect=AssertionError("unexpected CAD command")) as probe):
                 monitor = channel.return_value
-                monitor.state.return_value = {}
+                monitor.snapshot.return_value = {}
                 for error, code in ((None, "BRIDGE_OBSERVED"), ("CAD_BUSY", "BUSY"),
                                     ("BRIDGE_UPDATE_REQUIRED", "BRIDGE_NOT_CONNECTED")):
                     monitor.target.return_value = (frame, context, error)
@@ -75,9 +75,10 @@ class StatusWorkerTests(unittest.TestCase):
                     {"id": "autocad", "code": "BRIDGE_OBSERVED", "verified_windows": [runtime.window_identity(frame)]},
                     [], []
                 )["code"], "CAD_NOT_RUNNING")
-                monitor.state.return_value = {"recovery": {"request_id": "fixture"}}
+                monitor.snapshot.return_value = {"recovery": {"request_id": "fixture"}}
                 self.assertEqual(runtime.row("autocad", source, [42], ".", {}, {}, [frame], background=True)["code"],
                                  "RECOVERY_REQUIRED")
+                monitor.state.assert_not_called()
                 native.assert_not_called()
                 probe.assert_not_called()
 

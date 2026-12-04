@@ -32,6 +32,9 @@ class Store:
                   pending TEXT, busy INTEGER DEFAULT 0);
                 CREATE UNIQUE INDEX IF NOT EXISTS one_owner ON bindings(window_id) WHERE active=1;
             ''')
+            db.execute('BEGIN IMMEDIATE')
+            if 'kind' not in {r['name'] for r in db.execute('PRAGMA table_info(requests)')}:
+                db.execute("ALTER TABLE requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'rhino'")
 
     @contextmanager
     def db(self):
@@ -103,14 +106,15 @@ class Store:
             except sqlite3.IntegrityError:
                 raise ValueError("同套軟體已有這個視窗名稱，請換一個名稱。") from None
 
-    def request(self, label=None):
+    def request(self, label=None, kind="rhino"):
+        if kind not in ("rhino", "autocad"): raise ValueError("不支援這種視窗綁定。")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             number = db.execute("SELECT count(*) FROM requests").fetchone()[0]+1
             request_id = uuid.uuid4().hex
             label = (str(label).strip()[:48] if label else "") or f"連線 {number:02}"
-            db.execute("INSERT INTO requests VALUES (?,?,'pending',?,NULL)", (request_id, label, time.time()))
-        return {"request_id": request_id, "label": label, "code": request_id[:6].upper(), "state": "pending", "message": "請在 MCP Toolkit 選擇 Rhino 視窗；不要建立另一個要求。使用 get_window_binding 查詢本要求。"}
+            db.execute("INSERT INTO requests(id,label,state,created,binding_id,kind) VALUES (?,?,'pending',?,NULL,?)", (request_id, label, time.time(), kind))
+        return {"request_id": request_id, "label": label, "code": request_id[:6].upper(), "state": "pending", "kind": kind, "message": f"請在 MCP Toolkit 選擇 {NAMES[kind]} 視窗，再用 get_window_binding 查詢本要求。"}
 
     def request_status(self, request_id):
         with self.db() as db:
@@ -134,14 +138,16 @@ class Store:
             req = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             if not req or req["state"] != "pending" or time.time()-req["created"] > 300:
                 raise ValueError("這個選窗要求已取消或逾時，請由原對話重新要求連線。")
-            win = db.execute("SELECT * FROM windows WHERE id=? AND live=1 AND kind='rhino'", (window_id,)).fetchone()
+            win = db.execute("SELECT * FROM windows WHERE id=? AND live=1 AND kind=?", (window_id, req["kind"])).fetchone()
             if not win:
-                raise ValueError("這個 Rhino 視窗已關閉。")
+                raise ValueError("視窗已關閉或產品與連線要求不符。")
             data = json.loads(win["data"])
             if db.execute("SELECT id FROM bindings WHERE window_id=? AND busy=-1", (window_id,)).fetchone():
                 raise ValueError("先前指令結果未確認。請先檢查並儲存 Rhino 文件，再重新開啟 Rhino；此視窗暫不接受新連線。")
-            if data.get("guard_protocol") != 1:
+            if req["kind"]=="rhino" and data.get("guard_protocol")!=1:
                 raise ValueError("請更新 Rhino MCP 外掛並重新開啟 Rhino，才能使用視窗綁定。")
+            if req["kind"]=="autocad" and (data.get("guard_protocol") not in (3,4) or not data.get("document_epoch") or data.get("document_busy")):
+                raise ValueError("請先開啟圖面並等待 AutoCAD 橋接就緒、指令結束。")
             binding_id = uuid.uuid4().hex
             if replace_binding_id:
                 if not db.execute("SELECT id FROM bindings WHERE id=? AND window_id=? AND active=1", (replace_binding_id, window_id)).fetchone():
@@ -150,7 +156,7 @@ class Store:
             try:
                 db.execute("INSERT INTO bindings VALUES (?,?,?,?,1,?,?,NULL,0)", (binding_id, window_id, request_id, req["label"], data.get("document_serial", 0), data.get("document_epoch", 0)))
             except sqlite3.IntegrityError:
-                raise ValueError("這個 Rhino 已由其他連線使用，請選擇其他視窗或明確轉交。") from None
+                raise ValueError("這個視窗已由其他連線使用，請選擇其他視窗或明確轉交。") from None
             db.execute("UPDATE requests SET state='bound',binding_id=? WHERE id=?", (binding_id, request_id))
         return self.binding(binding_id)
 
@@ -176,7 +182,7 @@ class Store:
             b = db.execute("SELECT * FROM bindings WHERE id=? AND active=1", (binding_id,)).fetchone()
             if not b or context.get("document_epoch") is None: return
             pending = json.loads(b["pending"]) if b["pending"] else {}
-            if context["document_epoch"] < max(b["document_epoch"], pending.get("document_epoch", 0)): return
+            if context.get("kind")!="autocad" and context["document_epoch"] < max(b["document_epoch"], pending.get("document_epoch", 0)): return
             if (b["document_serial"], b["document_epoch"]) != (context["document_serial"], context["document_epoch"]):
                 db.execute("UPDATE bindings SET pending=? WHERE id=?", (json.dumps(context), binding_id))
 

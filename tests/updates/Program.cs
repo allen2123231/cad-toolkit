@@ -130,7 +130,7 @@ class Program {
             return "save CAD first";
         };
         await updates.Apply();Assert(launched==null&&updates.Message=="save CAD first","open CAD blocks handoff without forced close");
-        updates.ApplicationBlocker=_=>null;handler.Corrupt=true;await updates.Apply();Assert(launched==null,"checksum failure never launches installer");
+        updates.ApplicationBlocker=_=>null;handler.Corrupt=true;await updates.Apply();Assert(launched==null&&updates.FailureCode=="DOWNLOAD_HASH_MISMATCH","checksum failure is shown and never launches installer");
         Assert(!Directory.EnumerateFiles(root,"*.part",SearchOption.AllDirectories).Any(),"failed downloads clean staging files");
         handler.Corrupt=false;await updates.Apply();Assert(launched!=null,"verified installer handed off");
         Assert(launched!.ArgumentList.Contains("--root="+root)&&launched.ArgumentList.Contains("--apply-update")&&launched.ArgumentList.Contains("--expected-version="+handler.Version),"handoff preserves root and validates version");
@@ -147,9 +147,13 @@ class Program {
         updates.Save();using var reloaded=new UpdateController(root,client,handler.Policy);Assert(!reloaded.Preferences.Notifications&&reloaded.Preferences.LastSuccess.HasValue,"preferences persist across Toolkit restart");
         handler.Offline=false;
         var verifier=new ToolkitService(root,client,handler.Policy);
-        handler.TamperManifest=true;await Reject(()=>verifier.CheckUpdate("beta"),"tampered raw bytes rejected");handler.TamperManifest=false;
+        handler.TamperManifest=true;await Reject(()=>verifier.CheckUpdate("beta"),"tampered raw bytes rejected");
+        await updates.Check(true);Assert(updates.FailureCode=="MANIFEST_SIGNATURE_INVALID"&&!updates.Visible,"invalid manifest signature is shown and blocks update");
+        handler.TamperManifest=false;
         handler.UnknownKey=true;await Reject(()=>verifier.CheckUpdate("beta"),"unknown signing key rejected");handler.UnknownKey=false;
-        handler.MissingSignature=true;await Reject(()=>verifier.CheckUpdate("beta"),"unsigned update rejected");handler.MissingSignature=false;
+        handler.MissingSignature=true;await Reject(()=>verifier.CheckUpdate("beta"),"unsigned update rejected");
+        await updates.Check(true);Assert(updates.FailureCode=="MANIFEST_SIGNATURE_MISSING"&&!updates.Visible,"missing signature is shown and blocks update");
+        handler.MissingSignature=false;
         handler.WrongChannel=true;await Reject(()=>verifier.CheckUpdate("beta"),"signed but wrong channel rejected");handler.WrongChannel=false;
         handler.Version="99.0.0-dev.9";await verifier.CheckUpdate("beta");Assert(verifier.Update==null,"beta excludes dev previews");
         await verifier.CheckUpdate("preview");Assert(verifier.Update!=null,"preview explicitly accepts dev builds");
@@ -174,5 +178,5 @@ class Program {
         Assert(Directory.EnumerateFiles(preserved,"work.3dm",SearchOption.AllDirectories).Any(p=>File.ReadAllText(p)=="user work in install folder"),"CAD files inside install folder are backed up before removal");
         Console.WriteLine(JsonSerializer.Serialize(new{passed=true,checks,scope="Mock GitHub network with real downloads/hashes/handoff; actual owned-directory cleanup; no production installation changed",test_directory=baseDir}));
     }
-    static async Task Reject(Func<Task> action,string name){try{await action();throw new Exception(name);}catch(InvalidDataException){checks++;}}
+    static async Task Reject(Func<Task> action,string name){try{await action();throw new Exception(name);}catch(Exception ex) when(ex is InvalidDataException or UpdateIntegrityException){checks++;}}
 }

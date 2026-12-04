@@ -116,6 +116,9 @@ def main():
         if name == "autocad":
             shutil.copytree(source / "lisp-code", payload / "cad/autocad", dirs_exist_ok=True)
             build_autocad_input_lock(args.dotnet, payload / "cad/autocad")
+            from autocad_setup import build_protected_dispatcher
+            build_protected_dispatcher(payload / "cad/autocad/mcp_dispatch.lsp", ROOT / "engine",
+                                       payload / "cad/autocad-protected/mcp_dispatch.lsp")
         if name == "rhino":
             asset = spec.get("plugin_asset", {"version": spec["package_version"]})
             if tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] != asset["version"]:

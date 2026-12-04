@@ -64,7 +64,7 @@ public sealed class ToolkitService
             }
             Progress(null);Report("正在驗證下載檔案…");await Task.Yield();
             var actual = await Hash(temp);
-            if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("SHA-256 不符，已拒絕檔案。");
+            if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw new UpdateIntegrityException("DOWNLOAD_HASH_MISMATCH","下載檔案的 SHA-256 不符，已拒絕檔案。");
             File.Move(temp, file, true);
             Progress(100);Report("下載及驗證完成");
         }
@@ -192,6 +192,7 @@ public sealed class ToolkitService
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
         if(ExperienceState.Codex() is string codex)start.Environment["MCP_TOOLKIT_CODEX"]=codex;
+        start.Environment["MCP_TOOLKIT_SETUP_EXE"]=Environment.ProcessPath!;
         string engine=Path.Combine(payload,"engine","manager.py");
         if(action is "uninstall" or "remove_component"){
             string folder=Path.Combine(root,"desktop",Version,"uninstall-engine");Directory.CreateDirectory(folder);
@@ -275,16 +276,20 @@ public sealed class ToolkitService
         { update = null; Log("目前已是此通道最新版本。"); return; }
         var latest = candidates[0];
         var asset = latest.GetProperty("assets").EnumerateArray().FirstOrDefault(a => a.GetProperty("name").GetString() == "release-manifest.json");
-        if (asset.ValueKind == JsonValueKind.Undefined) throw new InvalidDataException("新版尚未提供完整安裝清單。");
+        if (asset.ValueKind == JsonValueKind.Undefined) throw new UpdateIntegrityException("MANIFEST_MISSING","公開版本缺少更新清單。可查看發布頁的手動升級說明。");
         string manifestUrl = asset.GetProperty("browser_download_url").GetString()!;
         string selectedVersion=latest.GetProperty("tag_name").GetString()![1..];
         if (!Policy.AllowsAsset(manifestUrl,selectedVersion)) throw new InvalidDataException("發布來源不符");
         var signatureAsset=latest.GetProperty("assets").EnumerateArray().FirstOrDefault(a=>a.GetProperty("name").GetString()=="release-manifest.sig");
-        if(signatureAsset.ValueKind==JsonValueKind.Undefined)throw new InvalidDataException("新版尚未提供簽署的更新清單。");
+        if(signatureAsset.ValueKind==JsonValueKind.Undefined)throw new UpdateIntegrityException("MANIFEST_SIGNATURE_MISSING","公開版本缺少更新清單簽章。可查看發布頁的手動升級說明。");
         string signatureUrl=signatureAsset.GetProperty("browser_download_url").GetString()!;
         if(!Policy.AllowsAsset(signatureUrl,selectedVersion))throw new InvalidDataException("簽章來源不符。");
         byte[] manifestBytes=await http.GetByteArrayAsync(manifestUrl,Token);
-        Policy.VerifyManifest(manifestBytes,await http.GetByteArrayAsync(signatureUrl,Token));
+        byte[] signatureBytes=await http.GetByteArrayAsync(signatureUrl,Token);
+        try{Policy.VerifyManifest(manifestBytes,signatureBytes);}
+        catch(InvalidDataException){
+            throw new UpdateIntegrityException("MANIFEST_SIGNATURE_INVALID","更新清單的簽章或公鑰不受信任，已停止檢查。");
+        }
         using var descriptor = JsonDocument.Parse(manifestBytes);
         if ("v" + descriptor.RootElement.GetProperty("version").GetString() != latest.GetProperty("tag_name").GetString()) throw new InvalidDataException("版本清單不一致");
         if(descriptor.RootElement.GetProperty("channel").GetString()!=UpdatePolicy.ChannelFor(selectedVersion))throw new InvalidDataException("版本頻道不一致。");

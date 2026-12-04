@@ -118,17 +118,28 @@ public sealed class ManagerWindow : Window
         var left=new StackPanel();int windowCount=host.Windows.Count(w=>Get(w,"kind")==kind);left.Children.Add(Text(windowCount>0?"已開啟視窗":"目前文件",10,color:Muted));var file=new StackPanel{Orientation=Orientation.Horizontal};file.Children.Add(NativeIcon(kind,windowCount==0,17));file.Children.Add(Text(windowCount>0?windowCount+" 個獨立視窗":Document(row),12));left.Children.Add(file);left.Children.Add(Text("MCP 服務",10,color:Muted));left.Children.Add(Text(Get(row,"version") is string ver&&ver.Length>0?"已安裝 "+ver:ExperienceState.Flag(row,"installed")?"已安裝 · 版本待確認":"尚未安裝",12));
         var right=new StackPanel();right.Children.Add(Text("連線方式／端口",10,color:Muted));right.Children.Add(Text(Get(row,"endpoint","尚未確認"),12));right.Children.Add(Text("版本狀態",10,color:Muted));right.Children.Add(Text(VersionLabel(row),12));Grid.SetColumn(right,1);grid.Children.Add(left);grid.Children.Add(right);panel.Children.Add(grid);
         var actions=new WrapPanel();
-        if(ExperienceState.Names.ContainsKey(kind)){actions.Children.Add(Button("開啟 "+Get(row,"product",ExperienceState.Names.GetValueOrDefault(kind,kind)),()=>OpenCad(kind),true));actions.Children.Add(RecheckButton(kind));actions.Children.Add(Button("選擇程式",()=>ChooseApplication(kind)));actions.Children.Add(Button(ExperienceState.Flag(row,"installed")?"設定／修復":"安裝 MCP",()=>setup(kind,ExperienceState.Flag(row,"installed")?4:3)));}
+        if(ExperienceState.Names.ContainsKey(kind)){
+            if(kind!="autocad"){
+                actions.Children.Add(Button("開啟 "+Get(row,"product",ExperienceState.Names.GetValueOrDefault(kind,kind)),()=>OpenCad(kind),true));
+                actions.Children.Add(Button("選擇程式",()=>ChooseApplication(kind)));
+            }
+            actions.Children.Add(RecheckButton(kind));
+            actions.Children.Add(Button(ExperienceState.Flag(row,"installed")?"設定／修復":"安裝 MCP",()=>setup(kind,ExperienceState.Flag(row,"installed")?4:3)));
+        }
         else actions.Children.Add(Button("查看 MCP 管理",()=>Navigate("mcps")));
         panel.Children.Add(actions);
-        if(kind=="autocad")panel.Children.Add(Button("中斷恢復",()=>new AutoCadRecoveryWindow(host){Owner=this}.Show()));
+        if(kind=="autocad"){
+            AddAutoCadProducts(panel);
+            panel.Children.Add(Button("查看選窗與文件確認",()=>new WindowPicker(host){Owner=this}.Show()));
+            panel.Children.Add(Button("中斷恢復",()=>new AutoCadRecoveryWindow(host){Owner=this}.Show()));
+        }
         if(host.LastCheckedAt(kind) is DateTime checkedAt)panel.Children.Add(Text("上次檢查："+checkedAt.ToString("HH:mm:ss"),10,color:Muted));
         if(!ExperienceState.Flag(row,"managed"))panel.Children.Add(Text("既有 MCP 設定 · 可直接檢查；完成 Toolkit 安裝與啟用後會記錄最近指令。",11,color:Muted));
         if(kind=="rhino"){
             panel.Children.Add(Text("由每段對話各自要求連線，Toolkit 會彈出選窗面板；這裡的檢視不會切換任何對話的目標。",11,color:Muted));
             panel.Children.Add(Button("查看選窗與文件確認",()=>new WindowPicker(host){Owner=this}.Show()));
         }
-        if(code=="SELECT_TARGET"&&kind!="rhino")panel.Children.Add(Text("目前可查看、命名與定位各個視窗。這套軟體的多視窗對話綁定尚未開放。",11,color:Muted));
+        if(code=="SELECT_TARGET"&&kind=="inventor")panel.Children.Add(Text("目前可查看、命名與定位各個視窗。這套軟體的多視窗對話綁定尚未開放。",11,color:Muted));
         foreach(var window in host.Windows.Where(w=>Get(w,"kind")==kind))WindowCards.Add(panel,host,window,this);
         var details=new StackPanel();
         if(host.CheckError(kind) is string checkError)details.Children.Add(Text("檢查錯誤："+checkError,11,color:Color("#B17A24")));
@@ -140,16 +151,39 @@ public sealed class ManagerWindow : Window
         panel.Children.Add(new Expander{Header="詳細資料",Content=details,Margin=new Thickness(0,8,0,0)});
         body.Children.Add(new Border{Child=panel,BorderBrush=Line,BorderThickness=new Thickness(0,0,0,1),Padding=new Thickness(0,22,0,20)});
     }
-    async void OpenCad(string kind) {
+    void AddAutoCadProducts(Panel panel){
+        var states=host.HasFreshWindows&&host.WindowPanel.TryGetProperty("autocad_products",out var products)?
+            products.EnumerateArray().ToArray():[];
+        foreach(var product in new[]{"AutoCAD","AutoCAD LT"}){
+            string label=product=="AutoCAD"?"AutoCAD 完整版":product;
+            var state=states.FirstOrDefault(r=>Get(r,"product")==product);
+            var windows=state.ValueKind==JsonValueKind.Object&&state.TryGetProperty("windows",out var frames)?
+                frames.EnumerateArray().ToArray():[];
+            string executable=Get(state,"executable");
+            var item=new StackPanel{Margin=new Thickness(0,10,0,8)};
+            item.Children.Add(Text(label,13,true));
+            item.Children.Add(Text(state.ValueKind!=JsonValueKind.Object?"正在確認安裝狀態":windows.Length>0?
+                string.Join("、",windows.Select(w=>Get(w,"code") switch{
+                    "READY"=>"橋接已連線","WAITING_FOR_DRAWING"=>"等待開圖","BUSY"=>"忙碌中",_=>"視窗已開 · 橋接待確認"})):
+                executable.Length>0?"已安裝 · 尚未開啟":"尚未找到主程式",11,color:Muted));
+            if(executable.Length>0)item.Children.Add(Text(executable,11,color:Muted));
+            var actions=new WrapPanel();
+            actions.Children.Add(Button("開啟 "+label,()=>OpenCad("autocad",product),true));
+            actions.Children.Add(Button("選擇程式",()=>ChooseApplication("autocad",product)));
+            item.Children.Add(actions);panel.Children.Add(item);
+        }
+    }
+    async void OpenCad(string kind,string? product=null) {
         try{
-            footer.Text=await host.OpenCad(kind);
+            footer.Text=await host.OpenCad(kind,product);
         }catch(Exception ex){Error(ex);}
     }
-    void ChooseApplication(string kind){
+    void ChooseApplication(string kind,string? product=null){
         var dialog=new OpenFileDialog{Title=kind=="autocad"?"選擇 AutoCAD 或 AutoCAD LT 主程式":"選擇 "+ExperienceState.Names[kind]+" 主程式",Filter="軟體主程式 (*.exe)|*.exe",CheckFileExists=true};
         if(dialog.ShowDialog(this)!=true)return;
-        if(!ExperienceState.ExecutableNames(kind).Contains(Path.GetFileName(dialog.FileName),StringComparer.OrdinalIgnoreCase)){Error(new InvalidOperationException("請選擇 "+string.Join(" 或 ",ExperienceState.ExecutableNames(kind))+"。"));return;}
-        try{var state=ExperienceState.Load(host.Root);state.Paths[kind]=dialog.FileName;state.Save(host.Root);footer.Text="已記住程式位置；按「開啟」即可使用，不需要輸入指令。";}
+        var names=product==null?ExperienceState.ExecutableNames(kind):new[]{product=="AutoCAD LT"?"acadlt.exe":"acad.exe"};
+        if(!names.Contains(Path.GetFileName(dialog.FileName),StringComparer.OrdinalIgnoreCase)){Error(new InvalidOperationException("請選擇 "+string.Join(" 或 ",names)+"。"));return;}
+        try{var state=ExperienceState.Load(host.Root);state.Paths[product??kind]=dialog.FileName;state.Save(host.Root);footer.Text="已記住程式位置；按「開啟」即可使用，不需要輸入指令。";}
         catch(Exception ex){Error(ex);}
     }
     void ToolkitUpdates() {
@@ -168,7 +202,7 @@ public sealed class ManagerWindow : Window
             if(host.Updates.CanCancel)updates.Children.Add(Button("取消下載",host.Updates.CancelDownload));
         }
         var toolkitActions=new WrapPanel();var check=Button("檢查更新",async()=>await host.Updates.Check(true));check.IsEnabled=!host.Updates.Busy;toolkitActions.Children.Add(check);
-        toolkitActions.Children.Add(Button("管理 MCP",()=>Navigate("mcps")));toolkitActions.Children.Add(Button("查看發布版本 ↗",()=>Process.Start(new ProcessStartInfo(host.Updates.ReleasePage){UseShellExecute=true})));updates.Children.Add(toolkitActions);
+        toolkitActions.Children.Add(Button("管理 MCP",()=>Navigate("mcps")));toolkitActions.Children.Add(Button("下載與手動升級說明 ↗",()=>Process.Start(new ProcessStartInfo(host.Updates.ReleasePage){UseShellExecute=true})));updates.Children.Add(toolkitActions);
         if(host.Updates.Visible){
             var release=host.Updates.Available!.Value;updates.Children.Add(Text("可更新至 "+host.Updates.Version,16,true));
             updates.Children.Add(MarkdownNotes.View(ExperienceState.Text(release,"notes")));

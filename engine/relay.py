@@ -64,7 +64,10 @@ def run(root, component, command, cwd=None, env=None):
     def application_reply(message):
         tool=message['params']['name'];arguments=message['params'].get('arguments') or {}
         try:
-            value=ensure_started(root,component) if tool=='open_application' else wait_for_application(root,component,arguments.get('wait_seconds',30))
+            product=arguments.get('product')
+            args=(root,component) if tool=='open_application' else (root,component,arguments.get('wait_seconds',30))
+            handler=ensure_started if tool=='open_application' else wait_for_application
+            value=handler(*args,product=product) if product else handler(*args)
             answer={'isError':value['state'] in ('not_installed','needs_attention'),'content':[{'type':'text','text':json.dumps(value,ensure_ascii=False)}]}
         except Exception as exc:
             answer={'isError':True,'content':[{'type':'text','text':str(exc)}]}
@@ -77,14 +80,15 @@ def run(root, component, command, cwd=None, env=None):
                 try:
                     message = json.loads(line)
                     if component=='autocad' and message.get('method')=='tools/call' and 'id' in message:
-                        from autocad_channel import local_channel,failed
+                        from autocad_channel import local_channel,failed,read
                         from autocad_access import readonly_tool
                         name=message.get('params',{}).get('name')
-                        if name not in ('open_application','get_application_state'):
-                            state=local_channel(root).state()
+                        if name not in ('open_application','get_application_state','request_window_binding','get_window_binding'):
+                            channel=local_channel(root)
+                            explicit_recovery=name=='get_recovery_state'
                             is_read=readonly_tool(name,message.get('params',{}).get('arguments') or {})
-                            if name=='get_recovery_state' or (state.get('recovery') and not is_read) or state.get('code')=='DESKTOP_BUSY_OTHER_CLIENT':
-                                value=state if name=='get_recovery_state' else failed('RECOVERY_REQUIRED' if state.get('recovery') else 'DESKTOP_BUSY_OTHER_CLIENT')
+                            if explicit_recovery or (not is_read and read(channel.recovery)):
+                                value=channel.state() if explicit_recovery else failed('RECOVERY_REQUIRED')
                                 identity=prefix+':'+json.dumps(message['id'])
                                 receipt(history.started,identity,component,name)
                                 receipt(history.finished,identity,'succeeded' if name=='get_recovery_state' else 'blocked')
@@ -124,11 +128,11 @@ def run(root, component, command, cwd=None, env=None):
                 if isinstance(message.get("result"),dict):
                     result = message["result"]
                     if "tools" in result:
-                        result["tools"].extend(application_tools())
+                        result["tools"].extend(application_tools(component))
                         if component=='autocad':result['tools'].append(recovery_tool())
                         line = (json.dumps(message,ensure_ascii=True)+"\n").encode("utf-8")
                     elif "serverInfo" in result:
-                        if component=='autocad':result['instructions']=result.get('instructions','')+'\nThis Toolkit server supports AutoCAD and AutoCAD LT. Check application state and product first. AutoCAD LT supports 2D drafting through the LISP/file-IPC bridge; never promise full AutoCAD 3D solid, surface, .NET or external COM capabilities in LT. If multiple AutoCAD/LT instances are open, stop and request one unambiguous target. Do not ask the user to type connection commands. On RECOVERY_REQUIRED, CAD_CLOSED, or an unknown result, use get_recovery_state/open_application to assist recovery. Never automatically repeat the previous command, including after reconnect or user confirmation. Requests blocked during recovery were NOT queued. Ask the user to inspect and confirm the drawing in Toolkit, then explicitly submit new work. Audited read-only operations remain available during write recovery through the isolated native read inbox. Use these managed tools for inspection. NEVER bypass recovery by using external COM, shell, raw mailbox files, SendCommand or arbitrary LISP. A successful read does not release the write barrier. This policy covers Toolkit-managed access, not third-party CAD clients.'
+                        if component=='autocad':result['instructions']=result.get('instructions','')+'\nThis Toolkit server supports AutoCAD and AutoCAD LT. Check application state and product first. AutoCAD LT supports 2D drafting through the LISP/file-IPC bridge; never promise full AutoCAD 3D solid, surface, .NET or external COM capabilities in LT. If multiple AutoCAD/LT instances are open, call request_window_binding, let the user choose in Toolkit, then call get_window_binding with that request_id before using CAD tools. Do not ask the user to type connection commands. If BINDING_DISCONNECTED is returned, stop immediately and tell the user this conversation’s selected CAD window closed or disconnected. Do not poll, automatically restart CAD, or choose a different window. Wait for the user to explicitly request a new selection. On RECOVERY_REQUIRED or an unknown result, use get_recovery_state to assist recovery. On CAD_CLOSED without an existing binding, tell the user CAD is closed. Never automatically repeat the previous command, including after reconnect or user confirmation. Requests blocked during recovery were NOT queued. Ask the user to inspect and confirm the drawing in Toolkit, then explicitly submit new work. Audited read-only operations remain available during write recovery through the isolated native read inbox. Use these managed tools for inspection. NEVER bypass recovery by using external COM, shell, raw mailbox files, SendCommand or arbitrary LISP. A successful read does not release the write barrier. This policy covers Toolkit-managed access, not third-party CAD clients.'
                         result["instructions"] = result.get("instructions","")+"\nBefore CAD operations, use open_application and get_application_state to obtain a visible main window. Never launch CAD with hidden shell flags, and never start a second process while the first is starting. A process alone is not readiness. Check the MCP bridge after the window opens. Do not ask the user for APPLOAD or manual connection commands; use Toolkit's installation/repair flow when necessary."
                         line = (json.dumps(message,ensure_ascii=True)+"\n").encode("utf-8")
                 if "id" in message:

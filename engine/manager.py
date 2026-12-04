@@ -375,9 +375,7 @@ class Manager:
             self.config.save(doc)
         try:
             self.install(payload, selected, defer_plugin=True)
-            for c in selected:
-                if c == 'rhino': self.configure_rhino()
-                elif c == 'autocad': self.configure_autocad()
+            if 'rhino' in selected: self.configure_rhino()
             target = self.state['candidate']['path']
             desired = {c: target for c in before['active']}
             self.register_plugin(desired, target, enabled)
@@ -387,6 +385,10 @@ class Manager:
             self.state['auto_enable_pending'] = before.get('auto_enable_pending', [])
             self.save()
             if setup: self.register_windows(Path(setup))
+            # Complete the protected deployment last. A declined elevation leaves the
+            # previous bundle and per-user locator intact for the restored version.
+            if 'autocad' in selected:
+                self.configure_autocad()
         except Exception:
             self.state = before
             self.save()
@@ -394,9 +396,6 @@ class Manager:
                 old = (before.get('candidate') or {}).get('path') or next(iter(before['active'].values()), None)
                 if old:
                     self.register_plugin(before['active'], old, enabled)
-                    if 'autocad' in selected:
-                        from autocad_setup import install_bundle
-                        install_bundle(before['active'].get('autocad', old))
                     if 'rhino' in selected:
                         from rhino_setup import install_plugin
                         install_plugin(before['active'].get('rhino', old))
@@ -409,16 +408,22 @@ class Manager:
             raise
         emit('更新完成。原安裝位置、啟用設定、視窗名稱與指令紀錄已保留，請重新啟動 Codex。', step='update', outcome='completed', backup=str(backup))
 
+    def autocad_setup_exe(self):
+        return Path(os.environ.get("MCP_TOOLKIT_SETUP_EXE", str(self.root / "McpToolkit.exe")))
+
     def configure_autocad(self):
         from autocad_setup import install_bundle
-        target=self.prepared().get('autocad')
+        target = self.prepared().get('autocad')
         if not target:
             raise RuntimeError('請先完成 AutoCAD 連線工具安裝。')
+        if processes('acad.exe'):
+            raise RuntimeError('請先儲存並關閉 AutoCAD 和 AutoCAD LT，再設定自動連線。')
         self.checkpoint()
+        emit('請在 Windows 授權安裝 AutoCAD 自動連線外掛。', step='configure_autocad',
+             component='autocad', cancellable=False)
         self.prepare_autocad(target)
-        result = install_bundle(target)
-        result['restart_required'] = bool(processes('acad.exe'))
-        emit('AutoCAD 自動連線已設定。若已開啟，請儲存工作並重新開啟；之後不需要 APPLOAD。',
+        result = install_bundle(target, self.autocad_setup_exe(), self.root)
+        emit('AutoCAD 與 LT 自動連線已設定。開啟圖面後即可檢查 MCP 連線。',
              step='configure_autocad', component='autocad', outcome='completed', result=result)
 
     def register_windows(self, setup, version=None):
@@ -574,6 +579,14 @@ class Manager:
         # Rhino registrations are external; never switch a loaded plugin silently.
         if self.state["active"].get("rhino") != previous.get("rhino") and processes("Rhino.exe"):
             raise RuntimeError("請先自行儲存工作並關閉 Rhino，再還原及重新註冊對應外掛")
+        if self.state["active"].get("autocad") != previous.get("autocad") and previous.get("autocad"):
+            from autocad_setup import install_bundle
+            if processes("acad.exe"):
+                raise RuntimeError("請先儲存並關閉 AutoCAD 和 AutoCAD LT，再還原橋接。")
+            previous_bridge = Path(previous["autocad"]) / "payload/cad/autocad-protected/mcp_dispatch.lsp"
+            if not previous_bridge.is_file():
+                raise RuntimeError("前一版使用舊的 AutoCAD 部署方式。請使用前一版安裝程式還原。")
+            install_bundle(previous["autocad"], self.autocad_setup_exe(), self.root)
         self.checkpoint()
         emit("正在還原設定，請等候完成。", step="configure", cancellable=False)
         self.config.restore_originals(self.state["originals"])
@@ -582,9 +595,6 @@ class Manager:
         self.state["previous"], self.state["active"] = self.state["active"], previous
         self.state['auto_enable_pending'] = []
         self.save()
-        if previous.get("autocad"):
-            from autocad_setup import install_bundle
-            install_bundle(previous["autocad"])
         emit("已還原上一組 MCP 設定；請重新啟動 Codex 對話。", active=previous)
 
     def remove_component(self, selected):
@@ -623,7 +633,7 @@ class Manager:
         native={'removed':[],'preserved':[]}
         if component=='autocad':
             from autocad_setup import remove_bundle
-            for target in targets:remove_bundle(target)
+            remove_bundle(prepared[component], self.autocad_setup_exe(), self.root)
         elif component=='rhino':
             from uninstall_cleanup import remove_rhino
             native=remove_rhino(targets,backup)
@@ -651,6 +661,10 @@ class Manager:
         if self.config.path.is_file(): shutil.copy2(self.config.path, backup / 'config-before.toml')
         self.checkpoint()
         emit("正在移除 Toolkit 設定並還原舊設定，請等候完成。", step="configure", cancellable=False)
+        target = self.prepared().get("autocad") or self.state.get("component_removals", {}).get("autocad")
+        if target:
+            from autocad_setup import remove_bundle
+            remove_bundle(target, self.autocad_setup_exe(), self.root)
         self.config.set_policy(set(), self.state["originals"])
         if self.state.get("plugin_registered"):
             cli = find_codex()
@@ -658,10 +672,6 @@ class Manager:
             run([cli, "plugin", "marketplace", "remove", "cad-toolkit-local"], timeout=60)
             self.state["plugin_registered"] = False
         self.config.restore_originals(self.state["originals"])
-        target = self.prepared().get("autocad")
-        if target:
-            from autocad_setup import remove_bundle
-            remove_bundle(target)
         from uninstall_cleanup import remove_rhino
         native = remove_rhino(targets, backup)
         atomic_json(backup / 'native-removal.json', native)

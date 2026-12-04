@@ -59,26 +59,53 @@ class DesktopTests(unittest.TestCase):
         history.clear(self.root)
         self.assertEqual(history.recent(self.root), [])
 
-    def test_owned_bundle_installs_per_document_and_preserves_foreign_files(self):
+    def test_protected_bundle_migration_repair_and_removal(self):
         target = self.root / "target"
-        (target / "autocad").mkdir(parents=True)
-        (target / "autocad/mcp_dispatch.lsp").write_text('(setq *mcp-ipc-dir* "C:/中文/ipc/")', encoding="utf-8")
-        atomic_json(target / "ready.json", {"version": "0.3.0-preview.1"})
-        result = install_bundle(target, self.root / "appdata")
-        bundle = Path(result["bundle"])
-        xml = ET.parse(bundle / "PackageContents.xml").getroot()
-        self.assertEqual(xml.get("UpgradeCode"), PRODUCT)
-        self.assertEqual(xml.find("Components/ComponentEntry").get("PerDocument"), "True")
-        self.assertEqual((bundle / "Contents/mcp_dispatch.lsp").read_text(encoding="utf-8"), (target / "autocad/mcp_dispatch.lsp").read_text(encoding="utf-8"))
-        install_bundle(target, self.root / "appdata")
-        remove_bundle(target, self.root / "appdata")
-        self.assertFalse(bundle.exists())
-        bundle.mkdir(parents=True)
-        (bundle / "PackageContents.xml").write_text('<ApplicationPackage ProductCode="foreign"/>')
-        with self.assertRaises(ValueError):
-            install_bundle(target, self.root / "appdata")
-        remove_bundle(target, self.root / "appdata")
-        self.assertTrue(bundle.exists())
+        source = target / "payload/cad/autocad-protected/mcp_dispatch.lsp"
+        source.parent.mkdir(parents=True)
+        source.write_text("(princ)", encoding="utf-8")
+        appdata, program, local = (self.root / name for name in ("appdata", "program", "local"))
+        legacy = appdata / "Autodesk/ApplicationPlugins/McpToolkit.bundle"
+        protected = program / "Autodesk/ApplicationPlugins/McpToolkit.bundle"
+        legacy.mkdir(parents=True)
+        (legacy / "PackageContents.xml").write_text(f'<ApplicationPackage UpgradeCode="{PRODUCT}"/>')
+        def elevate(_, action):
+            if action == "remove":
+                import shutil
+                shutil.rmtree(protected)
+            else:
+                self.assertFalse(legacy.exists(), "Legacy bundle must stop autoloading before install")
+                (protected / "Contents").mkdir(parents=True, exist_ok=True)
+                (protected / "PackageContents.xml").write_text(f'<ApplicationPackage UpgradeCode="{PRODUCT}"/>')
+                (protected / "Contents/mcp_dispatch.lsp").write_bytes(source.read_bytes())
+        with patch.dict(os.environ, {"APPDATA": str(appdata), "ProgramFiles": str(program), "LOCALAPPDATA": str(local)}):
+            with patch("autocad_setup.run_bundle_helper", side_effect=RuntimeError("UAC declined")):
+                with self.assertRaisesRegex(RuntimeError, "UAC declined"):
+                    install_bundle(target, "setup", self.root)
+            self.assertTrue(legacy.exists())
+            self.assertFalse((local / "McpToolkit.AutoCAD.ipc.txt").exists())
+            self.assertFalse(protected.exists())
+            with patch("autocad_setup.run_bundle_helper", side_effect=elevate):
+                first = install_bundle(target, "setup", self.root)
+                self.assertEqual(first["method"], "ProtectedApplicationPlugins")
+                unexpected = (protected / "Contents/mcp_dispatch.lsp")
+                unexpected.write_text("damaged")
+                self.assertEqual(first, install_bundle(target, "setup", self.root))
+                self.assertEqual(unexpected.read_text(), source.read_text())
+                self.assertTrue((local / "McpToolkit.AutoCAD.ipc.txt").is_file())
+                remove_bundle(target, "setup", self.root)
+                self.assertFalse(protected.exists())
+                self.assertFalse((local / "McpToolkit.AutoCAD.ipc.txt").exists())
+                self.assertEqual(first, install_bundle(target, "setup", self.root))
+                self.assertTrue(protected.exists())
+                self.assertFalse(legacy.exists())
+                remove_bundle(target, "setup", self.root)
+                legacy.mkdir()
+                (legacy / "PackageContents.xml").write_text('<ApplicationPackage ProductCode="foreign"/>')
+                with self.assertRaises(ValueError):
+                    install_bundle(target, "setup", self.root)
+                remove_bundle(target, "setup", self.root)
+                self.assertTrue(legacy.exists())
 
     def test_generated_managed_plugin_uses_transparent_history_relay(self):
         dest = self.root / "plugin"

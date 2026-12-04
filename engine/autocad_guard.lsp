@@ -14,22 +14,25 @@
   (mcp-toolkit-receipt-write request-id phase "")
   (vl-catch-all-apply 'mcp-toolkit-context-write nil))
 
-(defun mcp-toolkit-lt-open-file (path / docs doc existing)
+(defun mcp-toolkit-open-file (path / docs doc existing)
   (setq docs (vla-get-Documents (vlax-get-acad-object)))
   (vlax-for doc docs
     (if (= (strcase (vla-get-FullName doc)) (strcase path)) (setq existing doc)))
   (if (not existing) (setq existing (vla-Open docs path)))
   (if (= (strcase (vla-get-FullName existing)) (strcase path)) (vla-get-HWND existing)))
 
-(defun mcp-toolkit-lt-open (text request-id result-file / path result pending)
+(defun mcp-toolkit-open (text request-id result-file / path result pending scheduled)
   (setq path (mcp-json-get-string text "path"))
   (if (not (and path (findfile path)))
     (mcp-write-result result-file request-id nil nil "DRAWING_FILE_NOT_FOUND")
     (progn
-      ;; A new drawing can briefly activate during Open, then LT returns to
+      ;; A new drawing can briefly activate during Open, then AutoCAD may return to
       ;; this LISP's drawing. Report the exact native handle after Open returns.
       (mcp-toolkit-phase-write request-id "opening_document")
-      (setq result (vl-catch-all-apply 'mcp-toolkit-lt-open-file
+      (if (and (= (strcase (getvar "PROGRAM")) "ACAD")
+               (car (atoms-family 1 '("MCP-TOOLKIT-ACTIVATE-EXISTING-DRAWING"))))
+        (setq scheduled (vl-catch-all-apply 'mcp-toolkit-activate-existing-drawing (list *mcp-ipc-dir* request-id))))
+      (setq result (vl-catch-all-apply 'mcp-toolkit-open-file
                     (list (vl-string-translate "/" "\\" path))))
       (setq *mcp-toolkit-phase* "idle"
             pending (findfile (strcat *mcp-ipc-dir* "pcad-pending.json")))
@@ -40,7 +43,8 @@
             (mcp-write-result result-file request-id nil nil (vl-catch-all-error-message result)))
           ((and (numberp result) (> result 0))
             (mcp-toolkit-receipt-write request-id "opened_document"
-              (strcat ",\"document_hwnd\":" (vl-princ-to-string result))))
+              (strcat ",\"document_hwnd\":" (vl-princ-to-string result)
+                (if (eq scheduled 1) ",\"native_activation\":true" ""))))
           (T (mcp-write-result result-file request-id nil nil "DRAWING_OPEN_NOT_VERIFIED"))))
       (vl-catch-all-apply 'mcp-toolkit-context-write nil))))
 
@@ -113,9 +117,9 @@
             ((or *mcp-toolkit-native-busy* (> (getvar "CMDACTIVE") 0))
               (vl-file-delete file)
               (mcp-write-result result-file request-id nil nil "CAD_BUSY_NOT_EXECUTED"))
-            ((and (= (strcase (getvar "PROGRAM")) "ACADLT") (= cmd "drawing-open"))
+            ((= cmd "drawing-open")
               (vl-file-delete file)
-              (mcp-toolkit-lt-open text request-id result-file))
+              (mcp-toolkit-open text request-id result-file))
             (T
               (vl-file-delete file)
               (mcp-toolkit-phase-write request-id "claimed")

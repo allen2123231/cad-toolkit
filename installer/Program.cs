@@ -2,6 +2,10 @@ using System.Windows;
 namespace CadToolkit;
 public static class Program {
     [STAThread] public static void Main(string[] args) {
+        const string bundleAction = "--autocad-system-bundle=";
+        if(args.Length==1&&args[0].StartsWith(bundleAction,StringComparison.Ordinal)){
+            Environment.ExitCode=AutoCadSystemBundle.Run(args[0][bundleAction.Length..]);return;
+        }
         var app = new Application();
         if(args.Contains("--uninstall")&&!System.IO.Path.GetDirectoryName(Environment.ProcessPath)!.StartsWith(System.IO.Path.Combine(System.IO.Path.GetTempPath(),"McpToolkit-uninstall-"),StringComparison.OrdinalIgnoreCase)){try{UninstallCleanup.Launch(ToolkitApplication.Root(args));}catch(Exception ex){MessageBox.Show(ex.Message,"MCP Toolkit");}return;}
         bool installer=!args.Contains("--background")&&(args.Any(a=>a is "--setup" or "--update" or "--apply-update" or "--uninstall"||a.StartsWith("--components="))||string.Equals(System.IO.Path.GetFileNameWithoutExtension(Environment.ProcessPath),"McpToolkitSetup",StringComparison.OrdinalIgnoreCase));

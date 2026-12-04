@@ -20,7 +20,8 @@ async def upgrade_loaded_bridge(root,channel):
     # recovery barrier stays in place throughout loading. Only the exact owned,
     # installed, hash-verified bundle can be loaded, never an arbitrary path.
     with lease(channel.ipc):
-        frame,context,error=channel.target();record=read(channel.recovery)
+        record=read(channel.recovery)
+        frame,context,error=channel.recovery_target(record)
         if error:return failed(error)
         if context.get('guard_protocol')==4:return dict(ok=True)
         if context.get('guard_protocol')!=3 or not record or record.get('frame')!=identity(frame) or record.get('document',{}).get('id')!=context['document']['id']:
@@ -28,8 +29,13 @@ async def upgrade_loaded_bridge(root,channel):
         target=Path(read(Path(root)/'state.json')['active']['autocad']).resolve()
         if not target.is_relative_to((Path(root)/'versions').resolve()):return failed('BRIDGE_UPDATE_REQUIRED')
         receipt=read(target/'autocad-plugin.json',{})
-        bundle=Path(os.environ['APPDATA'])/'Autodesk/ApplicationPlugins/McpToolkit.bundle/Contents/mcp_dispatch.lsp'
-        source=target/'autocad/mcp_dispatch.lsp'
+        from autocad_setup import protected_bundle, legacy_bundle, inspect_owned
+        protected = receipt.get('method') == 'ProtectedApplicationPlugins'
+        package = protected_bundle() if protected else legacy_bundle()
+        if not inspect_owned(package, preserve_foreign=True) or Path(receipt.get('bundle', '')) != package:
+            return failed('BRIDGE_UPDATE_REQUIRED')
+        bundle = package / 'Contents/mcp_dispatch.lsp'
+        source = target / ('payload/cad/autocad-protected/mcp_dispatch.lsp' if protected else 'autocad/mcp_dispatch.lsp')
         if not bundle.is_file() or sha256(bundle)!=receipt.get('dispatcher_sha256') or sha256(source)!=sha256(bundle):
             return failed('BRIDGE_UPDATE_REQUIRED')
         sender,_=notifier(frame)
@@ -45,7 +51,7 @@ async def upgrade_loaded_bridge(root,channel):
         if done.empty() or done.get() is not None:return failed('BRIDGE_UPDATE_REQUIRED')
         settle=time.monotonic()+2
         while True:
-            current,new_context,error=channel.target()
+            current,new_context,error=channel.recovery_target(record)
             if (not error and (new_context or {}).get('guard_protocol')==4) or time.monotonic()>=settle:break
             await asyncio.sleep(.05)
         if error or identity(current)!=identity(frame) or new_context.get('guard_protocol')!=4 or new_context['document']['id']!=context['document']['id']:
@@ -60,7 +66,7 @@ async def prepare(root,request_id,target_token):
         return failed('RECOVERY_TARGET_CHANGED')
     upgrade=await upgrade_loaded_bridge(root,channel)
     if not upgrade.get('ok'):return upgrade
-    frame,context,error=channel.target()
+    frame,context,error=channel.recovery_target(state['recovery'])
     if error:return failed(error)
     _,post=notifier(frame)
     # The upgrade may add a switch serial; require the current verified token.

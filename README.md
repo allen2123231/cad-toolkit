@@ -4,11 +4,11 @@ Windows 右下角的 MCP 管理程式，整合 **Rhino、AutoCAD、Inventor**。
 
 點系統匣圖示查看小型狀態面板，需要時再開完整管理視窗。顯示目前文件、連線方式／端口、MCP 版本、安裝狀態與最近指令。
 
-**0.7.1** 修正一鍵升級時誤納已移除 MCP。0.7.0 加入 AutoCAD 寫入期間的鍵鼠鎖定與中斷核對，改善 AutoCAD LT 2027 開檔與另存，並清理重複的安裝快取。舊版 Beta 可從「設定與更新」檢查升級。0.7.0 請依本版說明手動升級。
+**0.7.2** 支援 AutoCAD 完整版與 LT 各自偵測、啟動，以及完整版多視窗對話綁定。安裝器會在 Windows 授權後部署受保護的共用橋接。原始 0.7.0／0.7.1 可沿用原位置手動升級。
 
 **Windows 相容性**。本版程式未加 Windows 程式簽章。執行 Smart App Control 或公司程式簽章政策的電腦可能會阻擋安裝或載入部分元件。 [程式簽章說明](docs/windows-signing.md)
 
-**[下載 Windows 安裝程式](https://github.com/allen2123231/cad-toolkit/releases/tag/v0.7.1)** · **[新版內容與舊版升級](docs/release-0.7.1.md)** · **[第一次使用](docs/getting-started.md)**
+**[下載 Windows 安裝程式](https://github.com/allen2123231/cad-toolkit/releases/tag/v0.7.2)** · **[新版內容與舊版升級](docs/release-0.7.2.md)** · **[第一次使用](docs/getting-started.md)**
 
 <img src="docs/images/mcp-install.png" width="620" alt="MCP Toolkit 新安裝介面，實際 WPF 渲染，示範資料">
 
@@ -31,7 +31,7 @@ Windows x64，約 3 GB 空間。不需要自行安裝 Python、Git 或 .NET SDK�
 
 - **小型面板**：三套 MCP 的狀態、文件、端口與相容版本。
 - **完整管理**：各套獨立安裝／修復、Rhino 每段對話獨立選窗、三套軟體視窗命名與定位、最近指令、Windows 登入時啟動、還原／解除設定。
-- **視窗綁定**：Rhino 首次操作時彈出 Toolkit 選窗面板，一窗一連線；視窗名稱可改名並同步到標題列，檔名只作附加資訊。文件切換需確認，舊指令不自動重播。AutoCAD、Inventor 此階段先提供視窗命名與定位，多視窗對話路由尚未開放。
+- **視窗綁定**：Rhino 首次操作時彈出 Toolkit 選窗面板，一窗一連線；視窗名稱可改名並同步到標題列，檔名只作附加資訊。文件切換需確認，舊指令不自動重播。AutoCAD 完整版支援多視窗對話路由。LT 與 Inventor 提供視窗命名與定位。
 - **背景監控**：每輪檢查有時間界限；未開啟、無文件、忙碌或未回應會分別顯示，不把歷史成功當作目前連線。
 - **自動開啟**：AI 使用 Toolkit 的啟動工具顯示 CAD 主視窗；已有背景視窗時先顯示，啟動中不重複開啟。Rhino 選窗要求會自動開啟軟體，再讓使用者選擇。
 - **自動連線**：Rhino 8 隨外掛啟動；AutoCAD 以每份圖面自動載入套件連線；Inventor MCP 自動附加正常開啟的 Inventor，避免 COM 冷啟動。
@@ -49,6 +49,6 @@ MCP Toolkit 本身尚未簽章，完整乾淨 Windows 與真人新手驗收尚�
 
 離線安裝可把同版本 `cad-toolkit-payload.zip` 放在 EXE 旁。CAD 授權及帳號登入仍可能需要網路。
 
-[開發文件](docs/development.md) · [本版更新](docs/release-0.7.1.md)
+[開發文件](docs/development.md) · [本版更新](docs/release-0.7.2.md)
 
 三套 MCP 分開維護：[Rhino](https://github.com/allen2123231/rhinomcp) · [AutoCAD](https://github.com/allen2123231/autocad-mcp) · [Inventor](https://github.com/allen2123231/inventor-mcp)。圖示及產品名稱屬各原權利人，必要授權文件隨套件保留。

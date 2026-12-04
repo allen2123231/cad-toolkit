@@ -152,8 +152,9 @@ public sealed class RuntimeHost : IDisposable
     }
     public async Task WindowAction(string action,params string[] arguments){await Run(action,arguments);await RefreshWindows();}
     public bool Connected=>Rows.Any(r=>ExperienceState.Text(r,"code")=="READY");
-    public async Task<string> OpenCad(string kind) {
-        var value=await Run("open-cad","--kind",kind);await RefreshWindows();return ExperienceState.Text(value,"message");
+    public async Task<string> OpenCad(string kind,string? product=null) {
+        var args=product==null?new[]{"--kind",kind}:new[]{"--kind",kind,"--product",product};
+        var value=await Run("open-cad",args);await RefreshWindows();return ExperienceState.Text(value,"message");
     }
     string? Python() {
         if(runtime!=null&&File.Exists(runtime))return runtime;

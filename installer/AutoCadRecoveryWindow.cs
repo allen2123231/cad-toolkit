@@ -27,7 +27,21 @@ public sealed class AutoCadRecoveryWindow : Window
         string next=state.ValueKind==JsonValueKind.Object?state.GetRawText():"";
         if(fingerprint==next)return;fingerprint=next;body.Children.Clear();
         body.Children.Add(Text(pending?"修改已暫停，上一批結果待確認":"AutoCAD 中斷恢復",23,true));
-        if(!pending){body.Children.Add(Text("目前沒有等待恢復的指令。",14,color:Muted));return;}
+        if(!pending){
+            bool busy=ExperienceState.Text(state,"code")=="DESKTOP_BUSY_OTHER_CLIENT";
+            body.Children.Add(Text(busy?"通道忙碌或有未完成的指令。等待目前操作結束後，可檢查中斷紀錄。":"目前沒有等待恢復的指令。",14,color:Muted));
+            if(busy)body.Children.Add(Button("檢查中斷紀錄",async()=>{
+                running=true;
+                try{
+                    var result=await host.Run("autocad-recovery-state");
+                    recoveryError=ExperienceState.Text(result,"code")=="DESKTOP_BUSY_OTHER_CLIENT"?"目前還有操作進行中，請稍後重新檢查。":null;
+                    await host.RefreshWindows();
+                }catch(Exception ex){recoveryError=ex.Message;}
+                finally{running=false;fingerprint=null;Render();}
+            }));
+            if(recoveryError!=null)body.Children.Add(Text(recoveryError,13,color:Muted));
+            return;
+        }
         var record=state.GetProperty("recovery");
         bool switched=record.TryGetProperty("document",out var original)&&original.ValueKind==JsonValueKind.Object
             &&state.TryGetProperty("current_document",out var active)&&active.ValueKind==JsonValueKind.Object

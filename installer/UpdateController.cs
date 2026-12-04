@@ -6,6 +6,10 @@ using System.Windows.Threading;
 
 namespace CadToolkit;
 
+public sealed class UpdateIntegrityException(string code,string message) : IOException(message) {
+    public string Code {get;}=code;
+}
+
 public sealed class UpdatePreferences {
     public bool Automatic {get;set;}=true;
     public bool Notifications {get;set;}=true;
@@ -39,6 +43,7 @@ public sealed class UpdateController : IDisposable {
     public bool CanCancel=>Applying&&downloadStop!=null;
     public string Message {get;private set;}="尚未檢查更新";
     public string? RequiredAction {get;private set;}
+    public string? FailureCode {get;private set;}
     public string? DownloadedInstaller {get;private set;}
     public event Action? Changed;
     public event Action<string>? Notify;
@@ -65,7 +70,7 @@ public sealed class UpdateController : IDisposable {
     public bool Due(DateTimeOffset now)=>Preferences.Automatic&&(!Preferences.LastAttempt.HasValue||now-Preferences.LastAttempt.Value>=TimeSpan.FromDays(1));
     public async Task Check(bool manual=false){
         if(Busy||(!manual&&!Due(DateTimeOffset.UtcNow)))return;
-        Busy=true;Message="正在檢查更新…";Preferences.LastAttempt=DateTimeOffset.UtcNow;Save();
+        Busy=true;FailureCode=null;RequiredAction=null;Message="正在檢查更新…";Preferences.LastAttempt=DateTimeOffset.UtcNow;Save();
         try{
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);timeout.CancelAfter(TimeSpan.FromSeconds(25));service.Token=timeout.Token;
             Available=null;
@@ -75,7 +80,15 @@ public sealed class UpdateController : IDisposable {
             if(Visible&&Preferences.Notifications&&Preferences.NotifiedVersion!=Version&&(!Preferences.RemindAfter.HasValue||DateTimeOffset.UtcNow>=Preferences.RemindAfter)){
                 Preferences.NotifiedVersion=Version;Notify?.Invoke(Version!);
             }
-        }catch(Exception ex) when(ex is HttpRequestException or IOException or InvalidDataException or JsonException or InvalidOperationException or OperationCanceledException or KeyNotFoundException or FormatException){Message="暫時無法檢查更新，現有連線不受影響。可稍後按「檢查更新」重試。";}
+        }catch(Exception ex) when(ex is HttpRequestException or IOException or InvalidDataException or JsonException or InvalidOperationException or OperationCanceledException or KeyNotFoundException or FormatException){
+            var failure=ex switch{
+                UpdateIntegrityException integrity=>(integrity.Code,integrity.Message),
+                OperationCanceledException=>("CHECK_TIMEOUT","檢查更新逾時，可稍後再試。"),
+                HttpRequestException=>("CHECK_NETWORK","無法連上發布來源，可稍後再試。"),
+                _=>("MANIFEST_INVALID","無法讀取或驗證更新資料。可查看發布頁及手動升級說明。")
+            };
+            FailureCode=failure.Item1;Message=failure.Item2+" 現有連線不受影響。";
+        }
         finally{Busy=false;Save();}
     }
     public void Later(){Preferences.RemindAfter=DateTimeOffset.UtcNow.AddDays(1);Preferences.NotifiedVersion=null;Save();}
@@ -113,7 +126,7 @@ public sealed class UpdateController : IDisposable {
     public async Task Apply(){
         if(Busy||Available is not JsonElement release)return;
         var selected=Components(root);if(selected.Length==0){Message="請先完成 MCP 安裝。";Changed?.Invoke();return;}
-        RequiredAction=null;
+        RequiredAction=null;FailureCode=null;
         if(ApplicationBlocker(selected) is string reason){RequiredAction=reason;Message=reason;Changed?.Invoke();return;}
         Busy=true;Applying=true;elapsed.Restart();lastActivity=DateTime.UtcNow;
         downloadStop=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
@@ -134,7 +147,17 @@ public sealed class UpdateController : IDisposable {
             DownloadedInstaller=exe;Message="下載驗證完成，正在更新並保留設定…";
             if(LaunchInstaller!=null)LaunchInstaller(start);else Process.Start(start);
         }catch(OperationCanceledException){Message="已取消下載更新，原版本與設定仍保留。";}
-        catch(Exception ex) when(ex is IOException or InvalidDataException or HttpRequestException or System.ComponentModel.Win32Exception or InvalidOperationException){Message="更新未完成，原版本與設定仍保留："+ex.Message;}
+        catch(Exception ex) when(ex is IOException or InvalidDataException or HttpRequestException or System.ComponentModel.Win32Exception or InvalidOperationException){
+            var failure=ex switch{
+                UpdateIntegrityException integrity=>(integrity.Code,integrity.Message),
+                System.ComponentModel.Win32Exception win when win.NativeErrorCode is 5 or 577 or 1260=>("WINDOWS_INSTALLER_BLOCKED","Windows 或公司政策拒絕開啟安裝程式。"),
+                System.ComponentModel.Win32Exception=>("INSTALLER_START_FAILED","無法開啟安裝程式。"),
+                HttpRequestException=>("DOWNLOAD_NETWORK","下載中斷，可再次嘗試。"),
+                IOException when Stage.StartsWith("1／3")||Stage.StartsWith("2／3")=>("DOWNLOAD_INCOMPLETE","安裝檔下載未完成，可再次嘗試。"),
+                _=>("UPDATE_FAILED","無法驗證或開啟安裝程式。")
+            };
+            FailureCode=failure.Item1;Message=failure.Item2+" 原版本與設定仍保留。";
+        }
         finally{downloadStop?.Dispose();downloadStop=null;elapsed.Stop();Busy=false;Applying=false;Percent=null;Changed?.Invoke();}
     }
     public void CancelDownload(){downloadStop?.Cancel();}

@@ -30,6 +30,19 @@ def api():
     return u, k
 
 
+def autocad_mdi_client(frame):
+    """Return the MDI receiver only for the original AutoCAD process and parent."""
+    u, _ = api()
+    main = int(frame["hwnd"])
+    child = u.FindWindowExW(main, None, "MDIClient", None)
+    if not child:
+        return None
+    process_id = W.DWORD()
+    if not u.GetWindowThreadProcessId(child, ctypes.byref(process_id)) or process_id.value != frame["pid"]:
+        return None
+    return int(child)
+
+
 def text(u, hwnd):
     buffer = ctypes.create_unicode_buffer(u.GetWindowTextLengthW(hwnd)+1)
     u.GetWindowTextW(hwnd, buffer, len(buffer))
@@ -148,13 +161,23 @@ def apply_names(root, windows, clear=False):
 
 def refresh(root, names=False):
     store = Store(root)
-    windows = store.sync(scan())
+    from autocad_context import read_context, binding_document
+    frames = scan()
+    for frame in frames:
+        if frame["kind"] != "autocad":
+            continue
+        try:
+            context = read_context(root, frame)
+        except RuntimeError:
+            continue
+        frame.update(binding_document(context), guard_protocol=context.get("guard_protocol"))
+    windows = store.sync(frames)
     for w in windows:
-        if w.get("binding") and w.get("guard_protocol") == 1:
-            store.observe(w["binding"]["id"], {k: w.get(k) for k in ("document_serial", "document_epoch", "document", "documentPath")})
+        if w.get("binding") and (w.get("guard_protocol") == 1 or (w["kind"]=="autocad" and w.get("document_epoch"))):
+            store.observe(w["binding"]["id"], {k: w.get(k) for k in ("kind", "document_serial", "document_epoch", "document", "documentPath")})
     if names: apply_names(root, windows)
     panel=store.panel()
-    if panel["requests"] and not any(w["kind"]=="rhino" for w in panel["windows"]):
+    if any(r["kind"]=="rhino" for r in panel["requests"]) and not any(w["kind"]=="rhino" for w in panel["windows"]):
         from cad_launch import application_state
         panel["application"]=application_state(root,"rhino")
     return panel

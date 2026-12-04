@@ -34,6 +34,18 @@ class NotifyTests(unittest.TestCase):
         with self.assertRaises(NotSent):self.sender._post_text('(c:mcp-dispatch)')
         self.app.ActiveDocument.SendCommand.assert_not_called()
 
+    def test_full_without_matching_com_uses_only_its_verified_mdi_child(self):
+        with (patch('autocad_session.matching_full_application', return_value=None),
+              patch('window_scan.autocad_mdi_client', return_value=43, create=True) as mdi,
+              patch('ctypes.WinDLL', create=True) as api):
+            api.return_value.PostMessageW.return_value=True
+            self.sender._post_text('(c:mcp-read)')
+        mdi.assert_called_once_with(self.frame)
+        calls=api.return_value.PostMessageW.call_args_list
+        self.assertEqual([args.args for args in calls],
+                         [(43, 0x0102, ord(char), 0) for char in '(c:mcp-read)\r'])
+        self.app.ActiveDocument.SendCommand.assert_not_called()
+
     def test_failed_send_is_uncertain_and_is_never_retried(self):
         self.app.ActiveDocument.SendCommand.side_effect=OSError('connection lost after invocation')
         with self.assertRaises(OSError):self.sender._post_text('(c:mcp-dispatch)')
@@ -53,6 +65,27 @@ class NotifyTests(unittest.TestCase):
             self.sender._post_text('(c:mcp-read)')
         self.assertEqual(app.calls,2)
         self.app.ActiveDocument.SendCommand.assert_called_once_with('(c:mcp-read)\n')
+
+
+class ClosedBindingToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_closed_bound_tool_stops_before_upstream_backend_initialization(self):
+        from autocad_session import Conversation, guard_bound_tool
+        import json
+        from unittest.mock import AsyncMock
+
+        conversation = Conversation(".")
+        conversation.request_id = "old-request"
+        conversation.binding_id = "old-binding"
+        old = {"hwnd": 42, "pid": 1, "processStart": 1}
+        vendor_tool = AsyncMock(side_effect=AssertionError("reached upstream backend"))
+        with (patch('autocad_session.Store') as store,
+              patch('window_scan.valid', return_value=False)):
+            store.return_value.binding.return_value = {"window": old}
+            managed_tool = guard_bound_tool(conversation, lambda _: lambda fn: fn, json.dumps)("drawing")(vendor_tool)
+            reply = json.loads(await managed_tool(operation="info"))
+        self.assertEqual(reply["code"], "BINDING_DISCONNECTED")
+        self.assertFalse(reply["retry_automatically"])
+        vendor_tool.assert_not_awaited()
 
 
 if __name__=='__main__':unittest.main()

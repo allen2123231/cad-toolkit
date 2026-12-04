@@ -1,8 +1,8 @@
 {
-  "version": "0.7.1",
+  "version": "0.7.2",
   "payload": {
-    "url": "https://github.com/allen2123231/cad-toolkit/releases/download/v0.7.1/cad-toolkit-payload.zip",
-    "sha256": "3be9f52badeb62d70e86b305656b696cb269b24dd198f2a5493b8d83d94df341",
-    "size": 138850976
+    "url": "https://github.com/allen2123231/cad-toolkit/releases/download/v0.7.2/cad-toolkit-payload.zip",
+    "sha256": "ffd3fcfb8bbb764200302b91de853d8838fc84fbfd2477e4a513f650b10db2fb",
+    "size": 138892473
   }
 }

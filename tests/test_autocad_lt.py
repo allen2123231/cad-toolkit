@@ -30,6 +30,33 @@ class LTTests(unittest.TestCase):
         # Exercise CSV fallback independently of the host's native process table.
         with patch('runtime.os.name','posix'),patch('runtime.subprocess.run',return_value=result):self.assertEqual(runtime.running_processes()['autocad'],[1234,5678])
 
+    def test_explicit_full_launch_does_not_reuse_existing_lt(self):
+        lt = {'kind': 'autocad', 'product': 'AutoCAD LT', 'pid': 1234, 'hwnd': 42}
+        full_exe = self.root / 'acad.exe'
+        with (patch('cad_launch.window_scan.scan', return_value=[lt]),
+              patch('cad_launch.processes', side_effect=lambda kind, product: [1234] if product == 'AutoCAD LT' else []),
+              patch('cad_launch.executable', return_value=full_exe),
+              patch('cad_launch.subprocess.Popen', return_value=Mock(pid=5678)) as launch):
+            self.assertEqual(cad_launch.ensure_started(self.root, 'autocad', 'AutoCAD')['pid'], 5678)
+            self.assertEqual(launch.call_args.args[0][0], str(full_exe))
+            self.assertEqual(cad_launch.application_state(self.root, 'autocad', 'AutoCAD LT')['windows'], [lt])
+
+    def test_backend_initialization_uses_exact_bound_window_when_both_products_are_open(self):
+        from autocad_session import Conversation, find_managed_window
+
+        full = {'kind': 'autocad', 'product': 'AutoCAD', 'pid': 1234, 'hwnd': 42, 'processStart': 1}
+        lt = {'kind': 'autocad', 'product': 'AutoCAD LT', 'pid': 5678, 'hwnd': 43, 'processStart': 2}
+        session = Conversation(self.root)
+        with (patch('autocad_session.window_scan.scan', return_value=[lt, full]),
+              patch('autocad_session.Store') as store):
+            store.return_value.windows.return_value = []
+            self.assertIsNone(find_managed_window(session))
+            session.binding_id = 'full'
+            store.return_value.binding.return_value = {'window': full}
+            self.assertEqual(find_managed_window(session), 42)
+            store.return_value.binding.return_value = {'window': {**full, 'processStart': 0}}
+            self.assertIsNone(find_managed_window(session))
+
     def test_existing_lt_is_reused_without_launch(self):
         frame={'kind':'autocad','pid':1234,'hwnd':42,'visible':True}
         with patch('cad_launch.window_scan.scan',return_value=[frame]),patch('cad_launch.subprocess.run',return_value=Mock(returncode=0,stdout='"acadlt.exe","1234","Console","1","10 K"\n')),patch('window_scan.locate'),patch('cad_launch.subprocess.Popen') as spawn:
@@ -89,7 +116,7 @@ class LTTests(unittest.TestCase):
 
     def test_per_document_bundle_contains_passive_native_status_and_creates_ipc(self):
         from manager import Manager
-        from autocad_setup import install_bundle
+        from autocad_setup import build_protected_dispatcher
         target=self.root/'version';source=target/'payload/cad/autocad';source.mkdir(parents=True)
         (source/'mcp_dispatch.lsp').write_text('(setq *mcp-ipc-dir* "C:/temp/")',encoding='utf-8');(target/'ready.json').write_text('{"version":"0.5.0-beta.5"}')
         manager=Manager.__new__(Manager);manager.root=self.root;manager.prepare_autocad(target)
@@ -99,14 +126,22 @@ class LTTests(unittest.TestCase):
         self.assertIn('TARGET_DOCUMENT_CHANGED_NOT_EXECUTED',prepared)
         self.assertIn('"waiting_input"',prepared)
         self.assertGreater(prepared.rfind('(defun c:mcp-dispatch'),prepared.find('(defun mcp-toolkit-context-write'))
-        receipt=install_bundle(target,self.root/'appdata');bundle=Path(receipt['bundle'])
-        self.assertEqual((bundle/'Contents/mcp_dispatch.lsp').read_text(encoding='utf-8'),prepared)
-        self.assertIn('PerDocument="True"',(bundle/'PackageContents.xml').read_text())
-        self.assertIn('ACADLT',(bundle/'PackageContents.xml').read_text())
-        import xml.etree.ElementTree as ET
-        package=ET.parse(bundle/'PackageContents.xml').getroot()
-        self.assertIn('ACADLT',package.find('RuntimeRequirements').get('Platform'))
-        self.assertEqual(package.get('AppVersion'),'0.5.0.5')
+        upstream = source/'mcp_dispatch.lsp'
+        upstream.write_text(
+            '(setq *mcp-ipc-dir* "C:/temp/")\n'
+            '(defun mcp-cmd-execute-lisp (params) (setvar "SECURELOAD" 0))\n'
+            ';; --- Drawing create implementation ---\n',
+            encoding="utf-8",
+        )
+        dest = target/'protected.lsp'
+        build_protected_dispatcher(upstream, Path(__file__).resolve().parents[1]/'engine', dest)
+        protected = dest.read_text(encoding="utf-8")
+        self.assertIn("McpToolkit.AutoCAD.ipc.txt", protected)
+        self.assertIn("program_files", protected)
+        self.assertIn("OPERATION_NOT_ALLOWED", protected)
+        self.assertNotIn("SECURELOAD", protected)
+        self.assertIn("mcp-toolkit-context-write", protected)
+        self.assertTrue(protected.index("mcp-toolkit-ipc-directory") < protected.index("vlr-command-reactor"))
 
     def test_managed_command_uses_guarded_bootstrap(self):
         from manager import mcp_command
@@ -137,6 +172,8 @@ class LTTests(unittest.TestCase):
         result=lambda **kw:types.SimpleNamespace(**kw)
         backend=guarded_backend(Base,result)();backend._toolkit_frame={'pid':123,'hwnd':42,'processStart':1};backend._hwnd=42
         class RaceChannel:
+            def target(self):
+                return frame, {"document":{"id":"new"}}, None
             async def dispatch(self,command,params,post,timeout):
                 post({'toolkit_frame':{'pid':123,'hwnd':42,'processStart':1},'toolkit_hwnd':42})
         backend._toolkit_channel=RaceChannel()

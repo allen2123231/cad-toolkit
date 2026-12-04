@@ -5,6 +5,7 @@ the barrier: no request arguments or executable work are queued for replay.
 """
 import asyncio
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -15,6 +16,10 @@ import threading
 import time
 import uuid
 from autocad_access import READ_COMMANDS
+
+
+class BindingDisconnected(ValueError):
+    """A previously bound CAD window can no longer receive requests."""
 
 
 class NotSent(RuntimeError):
@@ -28,18 +33,33 @@ def error_details(exc):
     return dict(error_type=type(exc).__name__,error=str(exc)[:1600])
 
 
+def access_ipc_file(operation, *args, **kwargs):
+    """Allow short-lived Windows readers and writers to release IPC files."""
+    deadline = time.monotonic() + .2
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except OSError as exc:
+            sharing = getattr(exc, 'winerror', None) in (5, 32, 33)
+            # Python file open uses the C runtime, which can omit winerror.
+            sharing |= os.name == 'nt' and exc.errno == errno.EACCES
+            if not sharing or time.monotonic() >= deadline:
+                raise
+            time.sleep(.01)
+
+
 def atomic(path, value):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
     try:
         tmp.write_text(json.dumps(value, ensure_ascii=True), encoding='utf-8')
-        os.replace(tmp, path)
+        access_ipc_file(os.replace, tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
 
 def read(path, default=None):
-    try: return json.loads(Path(path).read_text(encoding='utf-8-sig'), strict=False)
+    try: return json.loads(access_ipc_file(Path(path).read_text, encoding='utf-8-sig'), strict=False)
     except FileNotFoundError: return default
     # Malformed evidence must not silently become an empty mailbox.
 
@@ -73,14 +93,16 @@ def failed(code):
     messages = {
         'RECOVERY_REQUIRED':'上一批指令結果待確認。請在 Toolkit「中斷恢復」按「檢查並恢復連線」，檢查圖面並確認後重新提出新操作。此次要求未排入執行，也不會自動重送上一批。',
         'CAD_CLOSED':'AutoCAD／LT 已關閉。可使用 open_application 重新開啟；未傳送繪圖指令。',
-        'SELECT_TARGET':'請保留唯一且可見的 AutoCAD／LT 目標視窗，再重新提出操作。',
+        'BINDING_DISCONNECTED':'這個對話綁定的 AutoCAD／LT 視窗已關閉或解除連線。此次要求未執行。要繼續請明確要求重新選窗。',
+        'SELECT_TARGET':'請使用 request_window_binding 在 Toolkit 選擇 AutoCAD／LT 視窗。',
+        'DOCUMENT_CONFIRMATION_REQUIRED':'目前圖面已切換。請在 Toolkit 確認新圖面，再重新提出操作。',
         'CAD_BUSY':'AutoCAD／LT 正忙碌或有對話框。此次操作未傳送，請完成後重新提出。',
         'BRIDGE_UPDATE_REQUIRED':'AutoCAD／LT 外掛需要更新。請在 Toolkit 修復並儲存、重新開啟軟體，不需要輸入載入指令。',
         'DESKTOP_BUSY_OTHER_CLIENT':'另一個要求正在使用 AutoCAD 通道。此次要求未排入執行，稍後請重新提出。',
         'READ_FAILED':'唯讀查詢未完成，沒有解除修改暫停，也沒有重送操作。',
         'DRAWING_PATH_INVALID':'請指定完整的 DWG 檔案路徑。',
         'DRAWING_FILE_NOT_FOUND':'找不到要開啟的 DWG，未傳送指令。',
-        'DRAWING_OPEN_NOT_VERIFIED':'LT 無法確認目標 DWG 為目前圖面。請先查看 LT 已開啟的分頁。',
+        'DRAWING_OPEN_NOT_VERIFIED':'無法確認目標 DWG 為目前圖面。請先查看對話綁定的 AutoCAD／LT 視窗。',
         'RECOVERY_TARGET_CHANGED':'視窗或圖面已變更，請回到中斷時的圖面後重新檢查；無法確認時請儲存並重開 CAD。',
         'RECOVERY_MAIL_CONFLICT':'有其他待確認要求，已停止恢復；請保留紀錄供檢查，不會執行或重送。',
         'RECOVERY_PROOF_INVALID':'外掛未能確認舊指令已隔離，修改仍暫停。請稍後重新檢查，或儲存並重開 CAD。',
@@ -91,24 +113,45 @@ def failed(code):
 
 
 class Channel:
-    def __init__(self, root, frames, context, alive=None, activate_document=None):
+    def __init__(self, root, frames, context, alive=None, activate_document=None, binding=None):
         self.root=Path(root); self.ipc=self.root/'ipc'; self.frames=frames; self.context=context
         self.alive=alive or (lambda frame:any(identity(w)==frame for w in self.frames()))
         self.activate_document=activate_document
         self.pending=self.ipc/'pcad-pending.json'; self.recovery=self.ipc/'toolkit-recovery.json'
+        self.binding=binding
 
-    def target(self):
+    def target(self, check_document=True, recovery_frame=None):
         frames=[w for w in self.frames() if w.get('kind')=='autocad' and w.get('visible',True)]
-        if not frames: return None, None, 'CAD_CLOSED'
+        bound = None
+        if self.binding:
+            try: bound = self.binding()
+            except BindingDisconnected: return None, None, 'BINDING_DISCONNECTED'
+            except ValueError: return None, None, 'SELECT_TARGET'
+            if bound: frames = [f for f in frames if identity(f)==identity(bound["window"])]
+        if recovery_frame:
+            frames = [frame for frame in frames if identity(frame) == recovery_frame]
+        if not frames: return None, None, 'BINDING_DISCONNECTED' if bound else 'CAD_CLOSED'
         if len(frames)!=1: return None, None, 'SELECT_TARGET'
         frame=frames[0]
         try: context=self.context(frame)
         except (RuntimeError, ValueError, OSError): return frame, None, 'BRIDGE_UPDATE_REQUIRED'
-        if context.get('guard_protocol') not in (2,3,4) or not context.get('document',{}).get('id'):
+        if (context.get('guard_protocol') not in (2,3,4) or not context.get('document',{}).get('id')
+            or context.get('native_receiver_missing')):
             return frame, context, 'BRIDGE_UPDATE_REQUIRED'
+        if bound and check_document:
+            from autocad_context import binding_document
+            current = binding_document(context)
+            if any(current[k]!=bound[k] for k in ('document_serial','document_epoch')):
+                return frame, context, 'DOCUMENT_CONFIRMATION_REQUIRED'
         if context['document'].get('busy') or context.get('modal'):
             return frame, context, 'CAD_BUSY'
         return frame, context, None
+
+    def recovery_target(self, record):
+        original = (record or {}).get("frame")
+        if self.binding or not original or not self.alive(original):
+            return self.target()
+        return self.target(recovery_frame=original)
 
     def _token(self, frame, context):
         if not frame or not context: return ''
@@ -144,7 +187,7 @@ class Channel:
         # Used only for OS-proven death, an audited query, or proven pre-send
         # failure. Keep evidence locally for diagnosis; never load it again.
         for path in (self.pending,self.ipc/f'autocad_mcp_cmd_{key}.json'):
-            if path.exists(): os.replace(path,folder/path.name)
+            if path.exists(): access_ipc_file(os.replace, path, folder/path.name)
 
     def _reconcile(self):
         record=read(self.recovery)
@@ -156,7 +199,7 @@ class Channel:
             if (not pending or (pending.get('request_id')==key and pending.get('command')==record['command'])):
                 self._quarantine(record)
                 record.update(stage='archived_readonly',archived_at=time.time())
-                self._journal(record);self.recovery.unlink();record=None;pending=None
+                self._journal(record);access_ipc_file(self.recovery.unlink);record=None;pending=None
         if not pending and not record:
             orphans=sorted(self.ipc.glob('autocad_mcp_cmd_*.json'))
             if orphans:
@@ -187,15 +230,14 @@ class Channel:
                 lock=read(lock_path,{})
                 if (lock.get('request_id')==key and record.get('frame')
                     and lock.get('pid')==record['frame']['pid'] and lock.get('hwnd')==record['frame']['hwnd']):
-                    lock_path.unlink(missing_ok=True)
+                    access_ipc_file(lock_path.unlink, missing_ok=True)
                 # Do not move a different request if an obsolete client wrote it.
                 if pending and pending.get('request_id')==key: self._quarantine(record)
             atomic(self.recovery,record)
         return record
 
-    def _state(self):
-        record=self._reconcile()
-        frame,context,error=self.target()
+    def _describe(self, record):
+        frame,context,error=self.recovery_target(record)
         token=self._token(frame,context)
         proof=(record or {}).get('in_place_verified',{})
         revoked=read(self.ipc/('toolkit-revoked-'+self._id(record)+'.json'),{}) if record and proof else {}
@@ -213,6 +255,18 @@ class Channel:
                     can_confirm=bool(record and (same_verified or reopened)
                                      and not self.pending.exists() and not list(self.ipc.glob('autocad_mcp_cmd_*.json'))))
 
+    def snapshot(self):
+        """Report passive state without taking the execution lease or reconciling orphan files."""
+        record = read(self.recovery)
+        state = self._describe(record)
+        if not record and (self.pending.exists() or next(self.ipc.glob('autocad_mcp_cmd_*.json'), None)):
+            state.update(code='DESKTOP_BUSY_OTHER_CLIENT', read_available=False,
+                         write_available=False, target_token='')
+        return state
+
+    def _state(self):
+        return self._describe(self._reconcile())
+
     def state(self):
         try:
             with lease(self.ipc): return self._state()
@@ -222,7 +276,8 @@ class Channel:
             active=None
             if pending:
                 key=self._id(pending)
-                active=read(self.ipc/'toolkit-journal'/(key+'.json'),{})
+                active=dict(request_id=key, command=pending.get('command'),
+                            frame=pending.get('toolkit_frame'), ts=pending.get('ts'))
                 native=read(self.ipc/f'toolkit-receipt-{key}.json',{})
                 if native.get('request_id')==key:active={**active,'native_phase':native.get('phase')}
             return dict(recovery=read(self.recovery),active=active,code=str(exc),can_confirm=False,target_token='')
@@ -234,14 +289,14 @@ class Channel:
                 raise ValueError('請先按「檢查並恢復連線」或重新開啟 CAD，再檢查目前圖面。視窗或文件再次變更時需重新檢查。')
             record.update(stage='confirmed_no_replay',confirmed_at=time.time(),confirmed_target=state['current_frame'],confirmed_document=state['current_document'])
             self._journal(record)
-            self.recovery.unlink()
+            access_ipc_file(self.recovery.unlink)
             return dict(ok=True,message='已確認目前圖面。請回對話重新提出後續操作；先前指令不會自動重送。')
 
     async def prepare_recovery(self,request_id,target_token,post,timeout=6):
         try:
             with lease(self.ipc):
                 state=self._state();record=state.get('recovery')
-                frame,context,error=self.target()
+                frame,context,error=self.recovery_target(record)
                 if not record or record['request_id']!=request_id or error or state['target_token']!=target_token:
                     return failed(error or 'RECOVERY_TARGET_CHANGED')
                 if context.get('guard_protocol')!=4:return failed('BRIDGE_UPDATE_REQUIRED')
@@ -257,7 +312,7 @@ class Channel:
                 # cannot prove a delayed notifier is fenced or old work ended.
                 for stale in self.ipc.glob('autocad_mcp_recover_*.json'):
                     folder=self.ipc/'toolkit-interrupted-reads';folder.mkdir(exist_ok=True)
-                    os.replace(stale,folder/(uuid.uuid4().hex+'-'+stale.name))
+                    access_ipc_file(os.replace, stale, folder/(uuid.uuid4().hex+'-'+stale.name))
                 result=await self._read_dispatch('toolkit-recover',{'fence_request_id':request_id,'require_application_idle':int(switched),'expected_switch_serial':context['document'].get('switch_serial',0)},post,timeout,frame,context,access='recover')
                 payload=result.get('payload') or {}
                 if result.get('error')=='RECOVERY_DOCUMENT_BUSY_OR_UNVERIFIED':
@@ -266,7 +321,7 @@ class Channel:
                 if result.get('ok') and switched and 'application_idle' not in payload:
                     return failed('RECOVERY_CROSS_DOCUMENT_UPDATE_REQUIRED')
                 revoked=read(self.ipc/f'toolkit-revoked-{request_id}.json',{})
-                now_frame,now_context,now_error=self.target()
+                now_frame,now_context,now_error=self.recovery_target(record)
                 probe=payload.get('probe_id')
                 verified_token=target_token
                 if switched:
@@ -307,19 +362,21 @@ class Channel:
                     # Late read notifications have no path into the write inbox.
                     for stale in self.ipc.glob('autocad_mcp_read_*.json'):
                         folder=self.ipc/'toolkit-interrupted-reads';folder.mkdir(exist_ok=True)
-                        os.replace(stale,folder/(uuid.uuid4().hex+'-'+stale.name))
+                        access_ipc_file(os.replace, stale, folder/(uuid.uuid4().hex+'-'+stale.name))
                     return await self._read_dispatch(command,params,post,timeout,frame,context)
-                lt_open=frame.get('product')=='AutoCAD LT' and command=='drawing-open'
-                lt_save_as=(frame.get('product')=='AutoCAD LT' and command=='drawing-save' and bool(params.get('path')))
-                if lt_open or lt_save_as:
-                    if context.get('lt_file_operations')!=1:return failed('BRIDGE_UPDATE_REQUIRED')
+                is_lt=frame.get('product')=='AutoCAD LT'
+                verify_open=command=='drawing-open'
+                lt_save_as=is_lt and command=='drawing-save' and bool(params.get('path'))
+                if verify_open or lt_save_as:
+                    capability='lt_file_operations' if is_lt else 'verified_drawing_open'
+                    if context.get(capability)!=1:return failed('BRIDGE_UPDATE_REQUIRED')
                     path=params.get('path')
                     if not isinstance(path,str) or not Path(path).is_absolute() or Path(path).suffix.lower()!='.dwg':
                         return failed('DRAWING_PATH_INVALID')
                     destination=Path(os.path.abspath(path))
-                    if lt_open and not destination.is_file():return failed('DRAWING_FILE_NOT_FOUND')
+                    if verify_open and not destination.is_file():return failed('DRAWING_FILE_NOT_FOUND')
                     params={**params,'path':str(destination)}
-                    if lt_open and self._same_drawing_path(context['document'].get('path'),destination):
+                    if verify_open and self._same_drawing_path(context['document'].get('path'),destination):
                         return dict(ok=True,payload='opened: '+str(destination))
                 key=uuid.uuid4().hex
                 record=dict(request_id=key,command=command,frame=identity(frame),document=context['document'],stage='prepared',ts=time.time())
@@ -327,6 +384,8 @@ class Channel:
                 request=dict(request_id=key,command=command,toolkit_protocol=2,toolkit_hwnd=frame['hwnd'],
                              toolkit_document=context['document']['id'],toolkit_frame=identity(frame),
                              params={k:v for k,v in params.items() if v is not None},ts=record['ts'])
+                if verify_open:
+                    request['toolkit_open_deadline']=time.time()+timeout
                 atomic(self.pending,request)
                 atomic(self.ipc/f'autocad_mcp_cmd_{key}.json',request)
                 try:
@@ -340,41 +399,39 @@ class Channel:
                         except BaseException as exc:notices.put(exc)
                     threading.Thread(target=notify,daemon=True,name='cad-notify-'+key[:8]).start()
                     deadline=time.monotonic()+timeout
-                    activated=False
+                    activation_requested=False
                     while True:
                         result_path=self.ipc/f'autocad_mcp_result_{key}.json'
                         result=read(result_path)
                         native=read(self.ipc/f'toolkit-receipt-{key}.json',{})
-                        if lt_open and not (result and result.get('request_id')==key and not result.get('ok')):
-                            # LT returns to the originating LISP document after Open.
+                        if verify_open and not (result and result.get('request_id')==key and not result.get('ok')):
+                            # The native command can return to its originating document after Open.
                             # Wait for its native handle receipt before activating the
                             # new tab and observing the new active document context.
                             result=None
                             if (native.get('request_id')==key and native.get('phase')=='opened_document'
                                 and native.get('document_id')==context['document']['id']):
-                                live_frame,live_context,live_error=self.target()
+                                live_frame,live_context,live_error=self.target(check_document=False)
                                 if not live_error and identity(live_frame)==identity(frame):
                                     live_doc=live_context['document']
-                                    if activated:
-                                        if (live_doc['id']!=context['document']['id']
-                                            and self._same_drawing_path(live_doc.get('path'),destination)):
-                                            result=dict(request_id=key,ok=True,payload='opened: '+str(destination))
-                                    elif live_context.get('phase')=='idle' and not live_doc.get('cmdactive'):
+                                    if (live_doc['id']!=context['document']['id']
+                                        and self._same_drawing_path(live_doc.get('path'),destination)):
+                                        result=dict(request_id=key,ok=True,payload='opened: '+str(destination))
+                                    elif (not native.get('native_activation') and not activation_requested
+                                          and live_context.get('phase')=='idle'
+                                          and not live_doc.get('cmdactive') and live_doc['id']==context['document']['id']):
                                         handle=native.get('document_hwnd')
-                                        still_target=(live_doc['id']==context['document']['id']
-                                                      or self._same_drawing_path(live_doc.get('path'),destination))
-                                        if still_target and type(handle) is int and handle>0 and self.activate_document:
-                                            activated=self.activate_document(frame,handle,destination)
-                                        if not activated:
-                                            result=failed('DRAWING_OPEN_NOT_VERIFIED')
-                                            result['request_id']=key
+                                        if type(handle) is int and handle>0 and self.activate_document:
+                                            # Activation can settle after this Windows call returns. Dispatch
+                                            # it once and wait for the same frame to report the exact DWG.
+                                            activation_requested=self.activate_document(frame,handle,destination)
                         if result and result.get('request_id')==key:
                             record.update(stage='completed',finished_at=time.time(),ok=result.get('ok',False))
                             self._journal(record)
                             atomic(self.ipc/'pcad-receipts'/(key+'.json'),result)
-                            self.pending.unlink(missing_ok=True)
-                            (self.ipc/f'autocad_mcp_cmd_{key}.json').unlink(missing_ok=True)
-                            result_path.unlink(missing_ok=True)
+                            access_ipc_file(self.pending.unlink, missing_ok=True)
+                            access_ipc_file((self.ipc/f'autocad_mcp_cmd_{key}.json').unlink, missing_ok=True)
+                            access_ipc_file(result_path.unlink, missing_ok=True)
                             return result
                         if not notices.empty():raise notices.get_nowait()
                         if native.get('request_id')==key and native.get('phase')=='waiting_input':
@@ -438,11 +495,11 @@ class Channel:
         finally:
             # A delayed c:mcp-read can only inspect the read inbox. It can NEVER
             # fall through to an abandoned write, even after recovery is cleared.
-            mail.unlink(missing_ok=True);result_path.unlink(missing_ok=True)
+            access_ipc_file(mail.unlink, missing_ok=True);access_ipc_file(result_path.unlink, missing_ok=True)
             record['finished_at']=time.time();self._journal(record)
 
 
-def local_channel(root):
+def local_channel(root, binding=None):
     import window_scan
     from autocad_context import read_context
     from rhino_instances import process_start
@@ -464,11 +521,14 @@ def local_channel(root):
     def context(frame):
         value=read_context(root,frame)
         u,_=window_scan.api();value['modal']=not bool(u.IsWindowEnabled(int(frame['hwnd'])))
+        if frame.get('product')=='AutoCAD':
+            value['native_receiver_missing']=not window_scan.autocad_mdi_client(frame)
         return value
     def activate_document(frame,handle,destination):
         import win32con
         import win32gui
         import win32process
+        attempted=False
         try:
             hwnd=frame['hwnd']
             mdi=win32gui.FindWindowEx(hwnd,0,'MDIClient',None)
@@ -476,10 +536,10 @@ def local_channel(root):
                 or win32process.GetWindowThreadProcessId(handle)[1]!=frame['pid']
                 or win32gui.GetWindowText(handle).casefold()!=destination.name.casefold()):
                 return False
-            flags=win32con.SMTO_ABORTIFHUNG
-            win32gui.SendMessageTimeout(mdi,win32con.WM_MDIACTIVATE,handle,0,flags,1000)
-            _,active=win32gui.SendMessageTimeout(mdi,win32con.WM_MDIGETACTIVE,0,0,flags,1000)
-            return active==handle
+            attempted=True
+            win32gui.SendMessageTimeout(mdi,win32con.WM_MDIACTIVATE,handle,0,win32con.SMTO_ABORTIFHUNG,1000)
         except win32gui.error:
-            return False
-    return Channel(root,lambda:window_scan.scan(include_hidden=True),context,alive,activate_document)
+            pass
+        # Once sent, even a timeout can be followed by a late switch.
+        return attempted
+    return Channel(root,lambda:window_scan.scan(include_hidden=True),context,alive,activate_document,binding)
