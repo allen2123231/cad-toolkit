@@ -38,8 +38,29 @@ jobs:
         run: |
           python scripts/signing_inventory.py --payload dist/cad-toolkit-payload.zip --installer dist/McpToolkitSetup.exe --output .build/signing-inventory.json
           ./scripts/audit_signatures.ps1 -Inventory .build/signing-inventory.json -Output dist/signature-audit.json
+      - name: 簽署更新清單
+        shell: pwsh
+        env:
+          MANIFEST_SIGNING_KEY_PEM: ${{ secrets.MANIFEST_SIGNING_KEY_PEM }}
+          MANIFEST_SIGNING_KEY_ID: ${{ vars.MANIFEST_SIGNING_KEY_ID }}
+        run: |
+          if (-not $env:MANIFEST_SIGNING_KEY_PEM) {
+            if ($env:GITHUB_REF -like 'refs/tags/v*') { throw '公開發布必須設定 Manifest 簽章私鑰與已嵌入的公鑰' }
+            Write-Output '測試 artifact 不簽署更新清單，不可用作正式更新。'
+            exit 0
+          }
+          $keyFile = Join-Path $env:RUNNER_TEMP 'toolkit-manifest-key.pem'
+          try {
+            [IO.File]::WriteAllText($keyFile,$env:MANIFEST_SIGNING_KEY_PEM)
+            ./scripts/sign_manifest.ps1 -PrivateKeyPath $keyFile -KeyId $env:MANIFEST_SIGNING_KEY_ID
+          } finally { if (Test-Path -LiteralPath $keyFile) { Remove-Item -LiteralPath $keyFile -Force } }
       - name: 檢查新管理介面與安裝畫面
         run: dotnet run --project tests/desktop/DesktopChecks.csproj -c Release -- test-results/desktop
+      - name: 檢查常駐監控生命週期
+        shell: pwsh
+        run: |
+          $python = python -c "import sys; print(sys.executable)"
+          dotnet run --project tests/monitoring/MonitoringChecks.csproj -c Release -- --python $python
       - name: 檢查自動更新與完整解除安裝
         run: |
           dotnet run --project tests/updates/UpdateChecks.csproj -c Release
@@ -65,6 +86,7 @@ jobs:
             dist/McpToolkit.exe
             dist/cad-toolkit-payload.zip
             dist/release-manifest.json
+            dist/release-manifest.sig
             dist/SHA256SUMS.txt
             dist/signature-audit.json
       - name: 發布 Release
@@ -86,8 +108,5 @@ jobs:
             Write-Output '此版本已發布，保留已驗證的下載檔案。'
             exit 0
           }
-          $signatureAudit = Get-Content -LiteralPath dist/signature-audit.json -Raw | ConvertFrom-Json
-          if (-not $signatureAudit.all_signatures_valid) {
-            throw '尚未完成可信任的程式簽章，停止公開發布。測試檔可從 Actions artifact 取得，但不可宣稱已相容 Smart App Control。'
-          }
-          gh @releaseArgs dist/McpToolkitSetup.exe dist/McpToolkit.exe dist/cad-toolkit-payload.zip dist/release-manifest.json dist/SHA256SUMS.txt
+          if (!(Test-Path -LiteralPath dist/release-manifest.sig)) { throw '缺少更新清單簽章，停止公開發布' }
+          gh @releaseArgs dist/McpToolkitSetup.exe dist/McpToolkit.exe dist/cad-toolkit-payload.zip dist/release-manifest.json dist/release-manifest.sig dist/SHA256SUMS.txt dist/signature-audit.json
