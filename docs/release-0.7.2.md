@@ -13,6 +13,14 @@ Windows x64 正式版。
 
 先儲存並關閉 CAD。已使用 v0.7.1-r1 的使用者，可從 Toolkit 的「設定與更新」按「檢查更新」。原始 v0.7.0 或 v0.7.1 仍可能受到其內建 Windows 程式簽章要求限制，請直接下載 [v0.7.2 安裝程式](https://github.com/allen2123231/cad-toolkit/releases/download/v0.7.2/McpToolkitSetup.exe)，沿用原安裝位置。
 
+手動升級時，把 [cad-toolkit-payload.zip](https://github.com/allen2123231/cad-toolkit/releases/download/v0.7.2/cad-toolkit-payload.zip) 和 EXE 放在同一資料夾，在該資料夾開啟 PowerShell：
+
+~~~powershell
+.\McpToolkitSetup.exe --apply-update --expected-version=0.7.2
+~~~
+
+若原安裝位置未自動找到，在命令最後加上 --root="D:\McpToolkit"，並換成你的原安裝路徑。更新完成後，請重新啟動 Codex。
+
 更新清單有發布者簽章，安裝程式與 payload 會核對 SHA-256。Windows EXE 未加 Authenticode 程式簽章，公司電腦若有 Smart App Control 或程式簽章政策，請依公司 IT 流程部署。
 
 ## 驗收範圍

@@ -433,7 +433,7 @@ class DesktopChecks
                 window.Navigate(page);window.UpdateLayout();Assert(Find<Button>(window).All(b=>b.Focusable),"Keyboard focus "+page);
                 Assert(!Find<TextBlock>(window).Any(t=>t.Text.Contains("最新版本")),"Compatibility is not an online latest assertion");
                 if(page=="overview"){
-                    foreach(string name in new[]{"Rhino","AutoCAD","Inventor"})Assert(Find<Button>(window).Any(b=>b.Content?.ToString()=="開啟 "+name),"Correct application action "+name);
+                    foreach(string name in new[]{"Rhino","AutoCAD 完整版","AutoCAD LT","Inventor"})Assert(Find<Button>(window).Any(b=>b.Content?.ToString()=="開啟 "+name),"Correct application action "+name);
                     Assert(Find<TextBlock>(window).Any(t=>t.Text=="Inventor 01"),"Inventor home frame remains named without a document");
                     Assert(Find<Image>(window).Count()>=6,"Native application and document icons");
                 }
@@ -466,9 +466,13 @@ class DesktopChecks
             Assert(Find<TextBlock>(picker).Any(t=>t.Text=="Rhino 01 · 造型工作台")&&Find<TextBlock>(picker).Any(t=>t.Text=="Rhino 02 · 零件測試"),"Window identity is independent of same-name files");
             Assert(Find<Button>(picker).Any(b=>b.Content?.ToString()=="確認使用目前文件"),"Document switch needs confirmation");
             foreach(int dpi in new[]{96,144,192})Capture(picker,Path.Combine(output,"window-picker-"+dpi+".png"),dpi);picker.Close();
+            var multiFixture=System.Text.Json.Nodes.JsonNode.Parse(fixture.RootElement.GetRawText())!;
+            multiFixture["rows"]!.AsArray().Single(row=>row?["id"]?.GetValue<string>()=="inventor")!["code"]="SELECT_TARGET";
+            typeof(RuntimeHost).GetProperty("Snapshot")!.SetValue(host,JsonSerializer.SerializeToElement(multiFixture));
             var multi=new ManagerWindow(host,(_,_)=>{});multi.ShowActivated=false;multi.Show();multi.UpdateLayout();
-            foreach(string name in new[]{"AutoCAD 01","AutoCAD 02","Inventor 01"})Assert(Find<TextBlock>(multi).Any(t=>t.Text==name),"Named native frames "+name);
-            Assert(Find<TextBlock>(multi).Any(t=>t.Text.Contains("對話綁定尚未開放")),"Other CAD routing is not falsely advertised");
+            foreach(string name in new[]{"AutoCAD · AutoCAD 01","AutoCAD · AutoCAD 02","Inventor 01"})
+                Assert(Find<TextBlock>(multi).Any(t=>t.Text==name),"Named native frames "+name);
+            Assert(Find<TextBlock>(multi).Count(t=>t.Text.Contains("對話綁定尚未開放"))==1,"Only Inventor shows the unavailable binding message");
             Capture(multi,Path.Combine(output,"multi-window-overview-144.png"),144);multi.Close();
             var install=new InstallWindow(host,"rhino");install.ShowActivated=false;install.Show();install.UpdateLayout();
             Assert(Find<TextBlock>(install).Any(t=>t.Text=="安裝一次，開啟軟體就能連線"),"New installer entry point");
