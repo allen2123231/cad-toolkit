@@ -2,7 +2,7 @@ diff --git a/plugin/ToolkitIdentity.cs b/plugin/ToolkitIdentity.cs
 new file mode 100644
 --- /dev/null
 +++ b/plugin/ToolkitIdentity.cs
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,61 @@
 +using System;
 +using System.IO;
 +using Newtonsoft.Json.Linq;
@@ -51,8 +51,6 @@ new file mode 100644
 +        string code = null, message = null;
 +        if ((int?)guard["protocol"] != 1 || (string)guard["instance_id"] != InstanceId || (long?)guard["hwnd"] != (long)current["hwnd"])
 +        { code = "window_mismatch"; message = "Rhino 視窗身分已改變。請回 MCP Toolkit 重新選窗；此次工具未執行。"; }
-+        else if (!readOnly && ((long?)guard["document_serial"] != (long)current["document_serial"] || (long?)guard["document_epoch"] != (long)current["document_epoch"]))
-+        { code = "document_changed"; message = "Rhino 已切換文件。請在 MCP Toolkit 確認文件，再重新送出指令；此次工具未執行。"; }
 +        return code == null ? null : new JObject { ["status"] = "error", ["code"] = code, ["message"] = message };
 +    }
 +

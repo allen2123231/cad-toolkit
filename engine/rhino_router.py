@@ -14,37 +14,40 @@ import threading
 import time
 import uuid
 
+import cad_dialog
 import history
 from probe import Client
-from window_store import Store, window_lock
+from window_store import CadBusy, Store, window_lock
 import window_scan
-from cad_launch import ensure_started, wait_for_application, tools as application_tools
+from cad_launch import ensure_started, list_managed_windows, wait_for_application, tools as application_tools
 
 LOCAL = {"get_modeling_guidance", "get_rhinoscript_docs", "search_rhinoscript_functions", "list_rhinoscript_modules", "get_module_functions"}
-INSTRUCTIONS = """Rhino is managed by MCP Toolkit. Before any Rhino operation, call
-request_window_binding ONCE for this conversation. It automatically opens Rhino
-visibly if needed, or restores its hidden window; never start CAD with shell
-commands or hidden flags. Tell the user to choose a
-window in the Toolkit popup, then use get_window_binding(request_id,
-wait_seconds=45) to wait for the selection. If still pending, wait again on the
-SAME request until chosen/cancelled/expired; do not busy-poll or create duplicates.
-Retain the returned binding_id in this
-conversation and include it on EVERY Rhino operation. Never borrow another
-conversation's handle, choose by filename/port, or silently change targets.
-If document confirmation is required, tell the user to confirm in Toolkit;
-only resend a command after confirmation. Nothing is automatically replayed.
-Do not release or transfer a binding without the user's request.
-Do not ask the user to type mcpstart or drag an RHP file. If the automatic bridge
-cannot become ready, use Toolkit's installation/repair flow instead.
-"""
+INSTRUCTIONS = """Rhino connects automatically when a single visible window is open.
+Use open_application if needed. For an assigned window use request_window_binding(window_name="Rhino 01").
+Never ask the user to open Toolkit to choose a window. With multiple windows inspect list_windows
+or windows from SELECT_TARGET / request_window_binding(). Match document/documentPath and bind
+by window_name. Only if ambiguous, ask directly in AI chat with each window_name and document.
+Use open_picker=true only for explicitly requested manual selection. Pass the returned binding_id to target that
+specific window, especially on shared transports. Never borrow another conversation's handle.
+A binding follows the active document in its window without confirmation. Recheck document
+and object identities after switching tabs. Never replay interrupted work or substitute a
+different window. Use Toolkit repair if the bridge is unavailable. Never launch hidden CAD.
+Only on the AutoCAD service in a mixed workflow, handle RECOVERY_REQUIRED via get_recovery_state,
+verify with drawing.info, entity.list, layer.list or block.list, then call unlock_recovery(request_id=...)
+without replay or Toolkit clicks. Recheck before continuing and report the verification result.
+Never use AutoCAD recovery tools for a Rhino timeout.
+For Rhino dialogs pass the same binding_id or exact window_name. Import options require approval.
+""" + cad_dialog.INSTRUCTIONS
 
 
 def tool(name, description, properties, required=()):
     return {"name": name, "description": description, "annotations":{"readOnlyHint":name=="get_window_binding","destructiveHint":False,"openWorldHint":False}, "inputSchema": {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}}
 
 
-TOOLS = application_tools() + [
-    tool("request_window_binding", "Request a Rhino window selection in MCP Toolkit for this conversation. Call once, retain request_id, and wait for the user to choose. No CAD command is run.", {"label": {"type": "string", "description": "Optional short user-readable connection name, not a claimed Codex chat ID."}}),
+TOOLS = application_tools() + cad_dialog.tools(rhino=True) + [
+    tool("request_window_binding", "Bind the named or sole Rhino window immediately. With multiple windows return candidates for selection by document/documentPath.",
+         {"open_picker": {"type": "boolean", "default": False, "description": "Explicitly request the manual desktop picker."},
+          "label": {"type": "string", "default": ""}, "window_name": {"type": "string", "description": "Exact Toolkit window name, e.g. Rhino 01."}}),
     tool("get_window_binding", "Wait for an existing window selection request. Returns pending, bound (with binding_id), cancelled, expired, or disconnected. Use a bounded wait so selection can resume the conversation automatically; do not create duplicate requests.", {"request_id": {"type": "string"}, "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 45, "default": 30}}, ["request_id"]),
     tool("release_window_binding", "Release this conversation's binding only when requested by the user. Waits for running commands. Never closes Rhino or a document.", {"binding_id": {"type": "string"}}, ["binding_id"]),
 ]
@@ -52,6 +55,11 @@ TOOLS = application_tools() + [
 
 def result(data, error=False):
     return {"isError": error, "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}]}
+
+
+def choose_window(windows, error=False):
+    return result(dict(state="choose_window", code="SELECT_TARGET", windows=windows,
+                       message="偵測到多個 Rhino 視窗。請依 document/documentPath 自動呼叫 request_window_binding(window_name=...)，或在 AI 對話內詢問使用者要使用的視窗名稱。"), error)
 
 
 def wake_ui(root):
@@ -69,6 +77,7 @@ class Router:
         self.env = {**os.environ, **(env or {})}
         self.store = Store(root)
         self.clients = {}
+        self.implicit = {}
         self.clients_lock = threading.Lock()
         self.catalog_lock = threading.Lock()
         # The catalog never connects to a CAD instance. All document operations
@@ -99,30 +108,61 @@ class Router:
         matches = [v for v in candidates if (v["pid"], v["processStart"], v["hwnd"], v.get("instance_id")) == (w["pid"], w["processStart"], w["hwnd"], w.get("instance_id"))]
         if len(matches) != 1 or matches[0].get("guard_protocol") != 1:
             self.store.release(binding["id"])
-            raise ValueError("原本的 Rhino 已離線或外掛需要更新；請重新選窗，此次工具未執行。")
+            raise ValueError("BINDING_DISCONNECTED: 原本的 Rhino 已離線或外掛需要更新；請重新選窗，此次工具未執行。")
         # The verified instance can change port without changing window identity.
         w.update(matches[0])
         return binding
 
     def call(self, name, args):
+        if name in cad_dialog.TOOL_NAMES:
+            # A modal may be blocking the worker while it holds window_lock.
+            identity = uuid.uuid4().hex
+            binding_id = args.get("binding_id")
+            history.started(self.root, identity, "rhino", name, binding_id, None, args.get("window_name"))
+            outcome = "blocked"
+            try:
+                binding = self.store.binding(binding_id) if "binding_id" in args else None
+                if binding and binding["window"]["kind"] != "rhino":
+                    raise ValueError("無效的 Rhino binding_id。")
+                windows = list_managed_windows(self.root, "rhino")
+                value = cad_dialog.call_tool(self.root, name, args, windows, binding=binding)
+                outcome = "succeeded" if value["ok"] else "failed"
+                return result(value, not value["ok"])
+            finally:
+                history.finished(self.root, identity, outcome)
         if name == "open_application":
             value = ensure_started(self.root, "rhino")
             return result(value, value["state"] in ("not_installed", "needs_attention"))
+        if name == "list_windows":
+            return result({"windows": list_managed_windows(self.root, "rhino")})
         if name == "get_application_state":
             return result(wait_for_application(self.root,"rhino",args.get("wait_seconds",30)))
         if name == "request_window_binding":
-            # Check the application before persisting a request that cannot be shown.
-            wake_ui(self.root)
+            requested = args.get("window_name")
+            windows = [w for w in list_managed_windows(self.root, "rhino")
+                       if requested is None or w["window_name"] == requested]
+            if not windows:
+                if requested is not None:
+                    raise ValueError("找不到指定的 Rhino 視窗。")
+                application = ensure_started(self.root, "rhino")
+                if application["state"] != "window_open":
+                    return result(application, application["state"] in ("not_installed", "needs_attention"))
+                windows = list_managed_windows(self.root, "rhino")
+                if not windows:
+                    return result(application)
+            if len(windows) == 1:
+                b = self.store.claim_window(windows[0]["window_id"], kind="rhino",
+                                            name=requested, label=args.get("label"))
+                return result(self.store.request_status(b["request_id"]))
+            if args.get("open_picker") is not True:
+                return choose_window(windows)
             request = self.store.request(args.get("label"))
             try:
-                application = ensure_started(self.root, "rhino")
+                wake_ui(self.root)
             except Exception:
                 self.store.cancel(request["request_id"])
                 raise
-            if application["state"] in ("not_installed", "needs_attention"):
-                self.store.cancel(request["request_id"])
-                return result(application, True)
-            return result({**request, "application": application})
+            return result(request)
         if name == "get_window_binding":
             deadline = time.monotonic()+min(max(int(args.get("wait_seconds", 30)), 0), 45)
             while True:
@@ -131,7 +171,9 @@ class Router:
                     return result(status)
                 time.sleep(min(.3, max(0, deadline-time.monotonic())))
         if name == "release_window_binding":
-            b = self.store.binding(args["binding_id"])
+            b = self.store.binding(args["binding_id"], include_superseded=True)
+            if b["window"]["kind"] != "rhino":
+                raise ValueError("無效的 Rhino binding_id。")
             with window_lock(self.root, b["window_id"]):
                 self.store.release(b["id"])
             return result({"state": "released"})
@@ -139,18 +181,37 @@ class Router:
             with self.catalog_lock:
                 return self.catalog.request("tools/call", {"name": name, "arguments": args})
         binding_id = args.get("binding_id")
-        if not binding_id:
-            raise ValueError("請先呼叫 request_window_binding，在 Toolkit 選窗後取得 binding_id；此次工具未執行。")
-        b = self.store.binding(binding_id)
+        if "binding_id" in args:
+            if not isinstance(binding_id, str) or not binding_id:
+                raise ValueError("無效的 binding_id。")
+            b = self.store.binding(binding_id, include_superseded=True)
+            if b["window"]["kind"] != "rhino":
+                raise ValueError("無效的 Rhino binding_id。")
+        else:
+            windows = list_managed_windows(self.root, "rhino")
+            if len(windows) > 1:
+                return choose_window(windows, error=True)
+            if not windows:
+                raise ValueError("請用 request_window_binding(window_name=...) 指定唯一的 Rhino 視窗。")
+            window_id = windows[0]["window_id"]
+            # Cache only a handle for this verified sole frame. Never inherit a named selection.
+            binding_id = self.implicit.get(window_id)
+            if binding_id:
+                try:
+                    b = self.store.binding(binding_id, include_superseded=True)
+                except ValueError:
+                    binding_id = None
+            if not binding_id:
+                b = self.store.claim_window(window_id, kind="rhino")
+                binding_id = self.implicit[window_id] = b["id"]
         identity = uuid.uuid4().hex
         history.started(self.root, identity, "rhino", name, binding_id, b["window_id"], b["window"]["display_name"], b["label"])
         outcome = "blocked"
         try:
-            with window_lock(self.root, b["window_id"], timeout=180):
-                b = self.validate(self.store.binding(binding_id))
-                if b["busy"] == -1:
-                    raise ValueError("先前指令結果未確認。請檢查並儲存文件，再重新開啟 Rhino；此次工具未執行。")
-                # Confirmation and transfer also take this same cross-process lock.
+            with window_lock(self.root, b["window_id"], timeout=.5):
+                b = self.validate(self.store.binding(binding_id, include_superseded=True))
+                if not b["active"] or b["busy"]:
+                    self.store.claim_window(b["window_id"], kind="rhino", reclaim=binding_id, locked=True)
                 # Publish a frozen guard before creating/using the child worker.
                 guard = {"protocol": 1, "instance_id": b["window"]["instance_id"], "hwnd": b["window"]["hwnd"], "document_serial": b["document_serial"], "document_epoch": b["document_epoch"]}
                 path = self.guard_file(binding_id); path.parent.mkdir(exist_ok=True)
@@ -172,7 +233,7 @@ class Router:
                     elif outcome == "failed" and "mcpstart" in json.dumps(answer).lower():
                         answer = result({"error": "Rhino 連線已中斷。請在 MCP Toolkit 檢查連線或修復外掛；已載入外掛的 Rhino 請先儲存再重新開啟。"}, True)
                     return answer
-                except BaseException:
+                except BaseException as exc:
                     # A timeout has an unknown CAD outcome. Never retry it; retire
                     # the worker so a late response cannot satisfy the next call.
                     outcome = "interrupted"
@@ -181,6 +242,8 @@ class Router:
                     with self.clients_lock:
                         worker = self.clients.pop((binding_id, b["window"]["port"]), None)
                     if worker: worker.close()
+                    if isinstance(exc, TimeoutError):
+                        raise RuntimeError("Rhino 指令逾時，結果未確認。請先檢查文件，不會重送。") from exc
                     raise
                 finally:
                     if uncertain.exists():
@@ -204,8 +267,13 @@ class Router:
         if method == "tools/call":
             try:
                 return self.call(params["name"], params.get("arguments") or {})
+            except (CadBusy, TimeoutError) as exc:
+                return result({"code": "CAD_BUSY", "error": str(exc)}, True)
             except Exception as exc:
-                return result({"error": str(exc)}, True)
+                error = {"error": str(exc)}
+                if str(exc).startswith("BINDING_DISCONNECTED"):
+                    error["code"] = "BINDING_DISCONNECTED"
+                return result(error, True)
         with self.catalog_lock:
             answer = self.catalog.request(method, params)
         if method == "tools/list":
@@ -215,7 +283,7 @@ class Router:
                     schema = t["inputSchema"]
                     schema.setdefault("properties", {})["binding_id"] = {"type": "string", "description": "This conversation's binding_id returned by get_window_binding. Never use a different conversation's handle."}
                     required = schema.setdefault("required", [])
-                    if "binding_id" not in required: required.append("binding_id")
+                    if "binding_id" in required: required.remove("binding_id")
             answer["tools"].extend(TOOLS)
         return answer
 

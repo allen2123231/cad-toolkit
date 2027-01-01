@@ -7,7 +7,7 @@ class Program
     static int checks;
     static void Assert(bool value,string name){checks++;if(!value)throw new Exception(name);}
     static async Task Main(string[] args){
-        if(args.Contains("--worker-fixture")){
+        if(args.Contains("--worker-fixture")||args is ["-X","utf8",_, "worker", ..]){
             while(Console.ReadLine() is string line){
                 using var request=JsonDocument.Parse(line);var item=request.RootElement;
                 string action=item.GetProperty("params").GetProperty("action").GetString()!;
@@ -34,17 +34,31 @@ class Program
         using var timed=new StatusWorker(Start,TimeSpan.FromMilliseconds(500));
         try{await timed.Run("hang",[],CancellationToken.None);throw new Exception("Timeout ignored");}catch(TimeoutException){checks++;}
         await timed.Run("ping",[],CancellationToken.None);Assert(timed.Starts==2,"Timed-out worker replaced on next check");
-        using var snapshotWorker=new StatusWorker(Start,TimeSpan.FromSeconds(2));
+        // Use this executable in place of Python to exercise RuntimeHost's actual
+        // worker routing and compare process IDs across actions.
+        var root=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"toolkit-worker-routing-"+Guid.NewGuid().ToString("N"));
+        using(var host=new RuntimeHost(root,["--runtime="+Environment.ProcessPath],false)){
+            var probes=await Task.WhenAll(new[]{host.Run("windows"),host.Run("history")}
+                .Concat(ExperienceState.Names.Keys.Select(kind=>host.Run("status",kind,"background"))));
+            var pids=probes.Select(reply=>reply.GetProperty("pid").GetInt32()).ToArray();
+            Assert(pids[0]==pids[1]&&pids.Distinct().Count()==1+ExperienceState.Names.Count,
+                "RuntimeHost shares windows and history but isolates every CAD status process");
+            Assert((await host.Run("windows")).GetProperty("pid").GetInt32()==pids[0],"Window poll reuses the same worker after history");
+        }
+        using var cadWorker=new StatusWorker(Start,TimeSpan.FromSeconds(2));
         using var windowWorker=new StatusWorker(Start,TimeSpan.FromSeconds(2));
-        var originalSnapshot=await snapshotWorker.Run("ping",[],CancellationToken.None);
-        var originalWindows=await windowWorker.Run("ping",[],CancellationToken.None);
-        var blockedSnapshot=snapshotWorker.Run("hang",[],CancellationToken.None);
-        var freshWindows=await windowWorker.Run("ping",[],CancellationToken.None);
-        Assert(!blockedSnapshot.IsCompleted&&freshWindows.GetProperty("pid").GetInt32()==originalWindows.GetProperty("pid").GetInt32(),
-            "A blocked snapshot does not stop or restart the window monitor");
-        try{await blockedSnapshot;throw new Exception("Snapshot timeout ignored");}catch(TimeoutException){checks++;}
-        var recoveredSnapshot=await snapshotWorker.Run("ping",[],CancellationToken.None);
-        Assert(recoveredSnapshot.GetProperty("pid").GetInt32()!=originalSnapshot.GetProperty("pid").GetInt32()&&windowWorker.Starts==1,
+        var originalStatus=await cadWorker.Run("ping",[],CancellationToken.None);
+        var originalWindows=await windowWorker.Run("windows",[],CancellationToken.None);
+        var history=await windowWorker.Run("history",[],CancellationToken.None);
+        Assert(history.GetProperty("pid").GetInt32()==originalWindows.GetProperty("pid").GetInt32()&&windowWorker.Starts==1,
+            "Window snapshots and history share one read-only monitor");
+        var blockedStatus=cadWorker.Run("hang",[],CancellationToken.None);
+        var freshWindows=await windowWorker.Run("windows",[],CancellationToken.None);
+        Assert(!blockedStatus.IsCompleted&&freshWindows.GetProperty("pid").GetInt32()==originalWindows.GetProperty("pid").GetInt32(),
+            "A blocked CAD status check does not stop or restart the window monitor");
+        try{await blockedStatus;throw new Exception("Status timeout ignored");}catch(TimeoutException){checks++;}
+        var recoveredStatus=await cadWorker.Run("ping",[],CancellationToken.None);
+        Assert(recoveredStatus.GetProperty("pid").GetInt32()!=originalStatus.GetProperty("pid").GetInt32()&&windowWorker.Starts==1,
             "Recovery replaces only the blocked diagnostics process");
         int last=(await worker.Run("ping",[],CancellationToken.None)).GetProperty("pid").GetInt32();worker.Dispose();
         try{using var process=Process.GetProcessById(last);Assert(process.HasExited,"Disposal closes worker");}catch(ArgumentException){checks++;}

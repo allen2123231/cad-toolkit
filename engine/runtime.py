@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import threading
 import tomllib
 import contextlib
 import history
@@ -60,38 +61,11 @@ def load(path, default=None):
 
 def running_processes():
     if os.name == "nt":
-        # Toolhelp reads the live process table without launching tasklist.exe.
-        import ctypes
-        from ctypes import wintypes as W
-        class Entry(ctypes.Structure):
-            _fields_ = [("dwSize", W.DWORD), ("cntUsage", W.DWORD), ("th32ProcessID", W.DWORD),
-                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", W.DWORD),
-                        ("cntThreads", W.DWORD), ("th32ParentProcessID", W.DWORD),
-                        ("pcPriClassBase", W.LONG), ("dwFlags", W.DWORD), ("szExeFile", W.WCHAR * 260)]
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
-        kernel.CreateToolhelp32Snapshot.restype = W.HANDLE
-        kernel.Process32FirstW.argtypes = [W.HANDLE, ctypes.POINTER(Entry)]
-        kernel.Process32NextW.argtypes = [W.HANDLE, ctypes.POINTER(Entry)]
-        kernel.CloseHandle.argtypes = [W.HANDLE]
-        handle = kernel.CreateToolhelp32Snapshot(2, 0)
-        if handle == ctypes.c_void_p(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
+        from cad_products import running_executables, kind_for_executable
         result = {kind: [] for kind in NAMES}
-        try:
-            entry = Entry(); entry.dwSize = ctypes.sizeof(entry)
-            found = kernel.Process32FirstW(handle, ctypes.byref(entry))
-            while found:
-                for kind in NAMES:
-                    if entry.szExeFile.casefold() in {name.casefold() for name in EXECUTABLES[kind]}:
-                        result[kind].append(int(entry.th32ProcessID))
-                found = kernel.Process32NextW(handle, ctypes.byref(entry))
-            error = ctypes.get_last_error()
-            if error != 18:  # ERROR_NO_MORE_FILES
-                raise ctypes.WinError(error)
-            return result
-        finally:
-            kernel.CloseHandle(handle)
+        for name, pid in running_executables(exe for names in EXECUTABLES.values() for exe in names):
+            result[kind_for_executable(name)].append(pid)
+        return result
     import csv
     flags = 0x08000000 if os.name == "nt" else 0
     result = subprocess.run(["tasklist.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True,
@@ -119,6 +93,8 @@ def discover(root, config):
         if target:
             policy = config_data.get("plugins", {}).get("cad-toolkit@cad-toolkit-local", {})
             enabled = kind in state.get('active',{}) and policy.get("enabled", True) and policy.get("mcp_servers", {}).get(kind, {}).get("enabled", False)
+            if state.get("ai_entries") and kind in state.get("active", {}):
+                enabled = True
             scripts = Path(target) / "envs" / kind / "Scripts"
             command = [str(scripts / "rhinomcp.exe")] if kind == "rhino" else [str(scripts / "python.exe"), "-X", "utf8", "-m", "autocad_mcp" if kind == "autocad" else "src.server"]
             bootstrap=Path(target)/'payload/engine/autocad_session.py'
@@ -186,7 +162,7 @@ def health_client(source, kind, env):
 
 def probe(source, kind, root, port=None):
     env = {**os.environ, **source.get("env", {}), "PYTHONUTF8": "1", "AUTOCAD_MCP_BACKEND": "file_ipc",
-           "AUTOCAD_MCP_AUTOLOAD": "1" if source.get("managed") else "0", "AUTOCAD_MCP_IPC_TIMEOUT": "6"}
+           "AUTOCAD_MCP_AUTOLOAD": "1" if source.get("managed") else "0", "AUTOCAD_MCP_IPC_TIMEOUT": "6", "TOOLKIT_PASSIVE_PROBE": "1"}
     if port:
         env["RHINO_MCP_PORT"] = str(port)
     with health_client(source, kind, env) as client:
@@ -281,6 +257,9 @@ def row(kind, source, pids, root, manifest, choices, frames=None, background=Fal
                             read_available=recovery.get('read_available',False),write_available=False,
                             message='修改暫停；'+('可透過 MCP 唯讀查圖。' if recovery.get('read_available') else '唯讀查詢目前尚未就緒。')+'請檢查並確認圖面；不會自動補送。')
                 return info
+            if recovery.get("code") == "NO_DOCUMENT":
+                info.update(code="NO_DOCUMENT", message="請在 AutoCAD／LT 開啟或新增圖面，再重新檢查連線。")
+                return info
             if recovery.get('code')=='DESKTOP_BUSY_OTHER_CLIENT':
                 info.update(code='BUSY',message='另一個要求正在使用通道；背景檢查不會插入繪圖指令。')
                 return info
@@ -367,9 +346,191 @@ def row(kind, source, pids, root, manifest, choices, frames=None, background=Fal
     return info
 
 
+def recovery_items(root, windows):
+    """Identify interrupted work by the original process and frame, never by a reused title."""
+    from autocad_channel import identity, recovery_channels
+    for channel in recovery_channels(root):
+        state = channel.state()
+        record = state.get("recovery")
+        if not record:
+            continue
+        original = record.get("frame")
+        window = next((w for w in windows if w["kind"] == "autocad" and not record.get("closed_observed")
+                       and original and identity(w) == identity(original)
+                       and channel.ipc.name in ("ipc", f'window-{w["hwnd"]}')), None)
+        item = {**state, "window_id": window["window_id"] if window else None,
+                "request_id": record["request_id"], "command": record.get("command"),
+                "reason": record.get("reason"), "error": record.get("error"),
+                "interrupted_document": record.get("document")}
+        for key, default in (("current_document", None), ("read_available", False), ("write_available", False),
+                             ("recovery_mode", "unverified")):
+            item.setdefault(key, default)
+        yield channel, item
+
+
+def attach_recoveries(root, panel):
+    from autocad_channel import local_channel
+    by_id = {w["window_id"]: w for w in panel["windows"] if w["kind"] == "autocad"}
+    for w in by_id.values():
+        w["recovery"] = None
+    items = [item for _, item in recovery_items(root, panel["windows"])]
+    items.sort(key=lambda item: item["window_id"] is None)
+    for item in items:
+        window = by_id.get(item["window_id"])
+        if window and window["recovery"] is None:
+            window["recovery"] = {key: item[key] for key in (
+                "request_id", "command", "reason", "error", "can_confirm", "recovery_mode",
+                "target_token", "interrupted_document", "current_document", "read_available",
+                "write_available", "code")}
+    panel["autocad_recoveries"] = items
+    panel["autocad_recovery"] = items[0] if items else local_channel(root, desktop=False).snapshot()
+
+
+def prepare_recovery(root, source, request_id, token):
+    # Run inside the managed CAD environment, which owns the notification dependencies.
+    if not source or not source.get("managed"):
+        raise ValueError("請先完成 Toolkit 的 AutoCAD 安裝。")
+    result = subprocess.run([source["python"], "-X", "utf8", str(Path(__file__).with_name("autocad_recover.py")),
+                             "--root", str(root), "--request-id", request_id, "--target-token", token],
+                            capture_output=True, text=True, encoding="utf8", timeout=20,
+                            creationflags=0x08000000 if os.name == "nt" else 0)
+    if result.returncode:
+        raise ValueError("恢復檢查未完成。" + result.stderr[-800:])
+    value = json.loads(result.stdout)
+    if not value.get("ok"):
+        raise ValueError(value.get("error", "恢復檢查未完成，修改仍暫停。"))
+    return value
+
+
+_fence_lock = threading.Lock()
+_fences = {}
+
+
+def auto_fence(root, source):
+    """Schedule only native maintenance. Repeated status polls never resubmit drawing work."""
+    if not source.get("managed"):
+        return
+    from autocad_channel import recovery_channels, identity
+    for channel in recovery_channels(root):
+        if not channel.recovery.exists():
+            continue
+        state = channel.snapshot()
+        record = state.get("recovery")
+        if not record or state["can_confirm"] or state["code"] != "RECOVERY_REQUIRED":
+            continue
+        frame, context, error = channel.recovery_target(record)
+        if (error or not frame or record.get("frame") != identity(frame) or not state["target_token"]
+                or context.get("modal") or context["document"].get("busy")):
+            continue
+        key = (str(root), frame["hwnd"], record["request_id"], state["target_token"])
+        with _fence_lock:
+            if key in _fences:
+                continue
+            if len(_fences) >= 128:
+                finished = next((k for k, done in _fences.items() if done), None)
+                if finished is None:
+                    continue
+                del _fences[finished]
+            _fences[key] = False
+
+        def fence(key=key):
+            try:
+                prepare_recovery(root, source, key[2], key[3])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass  # Keep the barrier. Explicit unlock reports the reason and can try again.
+            finally:
+                with _fence_lock:
+                    _fences[key] = True
+        threading.Thread(target=fence, daemon=True, name="AutoCAD-recovery").start()
+
+
+def _settled_recovery(channel, key, deadline):
+    # A status worker may be proving isolation for this exact request. Wait
+    # only for its lease, never for a CAD command and never resubmit a probe.
+    while True:
+        state = channel.state()
+        record = state.get("recovery")
+        if record and record["request_id"] != key:
+            raise ValueError("中斷紀錄已變更，請重新檢查。")
+        if state["code"] != "DESKTOP_BUSY_OTHER_CLIENT":
+            return state
+        if time.monotonic() >= deadline:
+            raise ValueError("AutoCAD 通道仍在忙碌，請稍後再試。")
+        time.sleep(.1)
+
+
+def unlock_recovery(args):
+    from autocad_channel import identity
+    windows = window_scan.refresh(args.root)["windows"] if args.window_id else []
+    target = None
+    if args.window_id:
+        store = Store(args.root)
+        with store.db() as db:
+            row = db.execute("SELECT * FROM windows WHERE kind='autocad' AND id=?", (args.window_id,)).fetchone()
+            if row:
+                target = identity(store.window(row))
+    candidates = []
+    for channel, item in recovery_items(args.root, windows):
+        if args.window_id and item["window_id"] != args.window_id:
+            # The frame can close after the panel was shown but before the click.
+            original = item["recovery"].get("frame")
+            if not target or not original or target != identity(original):
+                if args.request_id and item["request_id"] == args.request_id:
+                    raise ValueError("中斷紀錄與指定的視窗不符，請重新檢查。")
+                continue
+        if not args.request_id or item["request_id"] == args.request_id:
+            candidates.append((channel, item))
+    if not candidates:
+        return {"ok": True, "already_unlocked": True}
+    if len(candidates) > 1:
+        raise ValueError("有多筆中斷紀錄，請指定視窗或要求識別。")
+    channel, item = candidates[0]
+    key = item["request_id"]
+    deadline = time.monotonic() + 7
+    if item["code"] == "DESKTOP_BUSY_OTHER_CLIENT":
+        item = _settled_recovery(channel, key, deadline)
+        if not item.get("recovery"):
+            return {"ok": True, "already_unlocked": True}
+    token = item["target_token"]
+    if args.target_token is not None and args.target_token != token and item["recovery_mode"] != "closed":
+        raise ValueError("目前圖面已改變，請重新檢查視窗。")
+    if not item["can_confirm"]:
+        if item["code"] != "RECOVERY_REQUIRED" or not token:
+            raise ValueError("AutoCAD 仍在忙碌或橋接尚未就緒，請完成目前指令後再解除寫入暫停。")
+        failure = None
+        try:
+            prepare_recovery(args.root, discover(args.root, args.config).get("autocad"), key, token)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            failure = exc
+        state = _settled_recovery(channel, key, deadline)
+        if not state.get("recovery"):
+            return {"ok": True, "already_unlocked": True}
+        if failure and (not state["can_confirm"] or state["target_token"] != token):
+            raise ValueError("尚未確認舊指令已隔離，寫入仍暫停。" + str(failure)) from failure
+        if not state["can_confirm"] or state["recovery"]["request_id"] != key:
+            raise ValueError("AutoCAD 尚未完成隔離，請等待目前指令結束後再試。")
+        token = state["target_token"]
+    while True:
+        try:
+            channel.confirm(key, token)
+            break
+        except RuntimeError as exc:
+            if str(exc) != "DESKTOP_BUSY_OTHER_CLIENT" or time.monotonic() >= deadline:
+                raise ValueError("AutoCAD 通道仍在忙碌，請稍後再試。") from exc
+            # The nonblocking lease was taken by a poll before confirm ran.
+            # Revalidate the original request and token under lock on retry.
+            time.sleep(.1)
+    return {"ok": True, "message": "已解除寫入暫停。舊指令已隔離，不會自動重送。"}
+
+
 def single_status(root, config, manifest, kind, background):
     sources = discover(root, config)
     pids = running_processes()
+    if kind == "autocad":
+        try:
+            auto_fence(root, sources.get(kind, {}))
+        except (OSError, ValueError):
+            pass  # The status row below reports unreadable evidence without sending work.
     result = row(kind, sources.get(kind, {}), pids[kind], root, manifest, {}, background=background)
     if result["code"] in ("READY", "BRIDGE_OBSERVED"):
         result = visible_status(result, window_scan.scan(), running_processes()[kind])
@@ -419,7 +580,7 @@ def snapshot(root, config, manifest):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["worker", "row-worker", "snapshot", "row", "clear-history", "windows", "rename-window", "locate-window", "bind-window", "cancel-binding", "release-binding", "confirm-document", "clear-window-titles", "open-cad", "application-state", "autocad-recovery-state", "prepare-autocad-recovery", "confirm-autocad-recovery"])
+    parser.add_argument("action", choices=["worker", "row-worker", "snapshot", "row", "clear-history", "windows", "rename-window", "locate-window", "bind-window", "cancel-binding", "release-binding", "confirm-document", "clear-window-titles", "open-cad", "application-state", "autocad-recovery-state", "prepare-autocad-recovery", "confirm-autocad-recovery", "unlock-autocad-recovery"])
     parser.add_argument("--root", required=True)
     parser.add_argument("--config", default=str(Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "config.toml"))
     parser.add_argument("--manifest")
@@ -469,10 +630,13 @@ def main(argv=None):
     elif args.action == "clear-history":
         history.clear(args.root)
         value = {"ok": True}
+    elif args.action == "confirm-document":
+        value = {"ok": True}
+    elif args.action == "unlock-autocad-recovery":
+        value = unlock_recovery(args)
     elif args.action == "windows":
         value = window_scan.refresh(args.root, names=True)
-        from autocad_channel import local_channel
-        value['autocad_recovery']=local_channel(args.root).snapshot()
+        attach_recoveries(args.root, value)
         from cad_launch import product_status
         value['autocad_products']=product_status(args.root,value['windows'])
     elif args.action == 'autocad-recovery-state':
@@ -482,14 +646,8 @@ def main(argv=None):
         from autocad_channel import local_channel
         value=local_channel(args.root).confirm(args.request_id,args.target_token)
     elif args.action == 'prepare-autocad-recovery':
-        source=discover(args.root,args.config).get('autocad')
-        if not source or not source.get('managed'):raise ValueError('請先完成 Toolkit 的 AutoCAD 安裝。')
-        result=subprocess.run([source['python'],'-X','utf8',str(Path(__file__).with_name('autocad_recover.py')),
-                               '--root',args.root,'--request-id',args.request_id,'--target-token',args.target_token],
-                              capture_output=True,text=True,encoding='utf8',timeout=20,creationflags=0x08000000 if os.name=='nt' else 0)
-        if result.returncode:raise ValueError('恢復檢查未完成。'+result.stderr[-800:])
-        value=json.loads(result.stdout)
-        if not value.get('ok'):raise ValueError(value.get('error','恢復檢查未完成，修改仍暫停。'))
+        value = prepare_recovery(args.root, discover(args.root, args.config).get("autocad"),
+                                 args.request_id, args.target_token)
     elif args.action in ("open-cad","application-state"):
         from cad_launch import ensure_started, wait_for_application
         if not args.kind: raise ValueError("請指定要開啟的軟體。")
@@ -502,16 +660,10 @@ def main(argv=None):
             window_scan.apply_names(args.root, panel["windows"], clear=True)
         elif args.action == "cancel-binding":
             store.cancel(args.request_id)
-        elif args.action in ("release-binding", "confirm-document"):
+        elif args.action == "release-binding":
             b = store.binding(args.binding_id)
             with window_lock(args.root, b["window_id"], timeout=25):
-                b = store.binding(args.binding_id)
-                if args.action == "release-binding": store.release(args.binding_id)
-                else:
-                    current = b["window"]
-                    if (current.get("document_serial"), current.get("document_epoch")) != (args.serial, args.epoch):
-                        raise ValueError("文件再次切換，請重新確認。")
-                    store.confirm(args.binding_id, args.serial, args.epoch)
+                store.release(args.binding_id)
         else:
             if not window: raise ValueError("視窗已關閉，請重新選取。")
             if args.action == "rename-window":
@@ -519,10 +671,7 @@ def main(argv=None):
                 window_scan.apply_names(args.root, store.windows())
             elif args.action == "locate-window": window_scan.locate(window)
             elif args.action == "bind-window":
-                with window_lock(args.root, args.window_id, timeout=25):
-                    # Refresh again after waiting for an in-flight command.
-                    window_scan.refresh(args.root)
-                    store.bind(args.request_id, args.window_id, args.binding_id)
+                store.bind(args.request_id, args.window_id, args.binding_id)
         value = {"ok": True}
     return value
 

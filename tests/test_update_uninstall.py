@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -27,6 +28,37 @@ class UpdateTests(unittest.TestCase):
         (self.manager.root/'ui-state.json').write_text('{"custom":"kept"}')
     def tearDown(self): self.env.stop();self.temp.cleanup()
     def prepare(self,*args,**kwargs): self.manager.state['candidate']={'path':'new','selected':['inventor']}
+    def test_setup_replaces_active_client_paths_and_queues_only_new_components(self):
+        manager = self.manager
+        template = Path(__file__).resolve().parents[1] / 'plugins/cad-toolkit'
+        old = manager.root / 'versions/old'
+        atomic_json(old / 'ready.json', {'version':'1'})
+        shutil.copytree(template, old / 'payload/plugins/cad-toolkit')
+        manager.state.update(active={'inventor':str(old)}, candidate=None, auto_enable_pending=['inventor'])
+        payload = self.base / 'payload'
+        atomic_json(payload / 'bundle.json', {'version':'2', 'files':{}})
+        digest = hashlib.sha256((payload / 'bundle.json').read_bytes()).hexdigest()[:12]
+        new = manager.root / 'versions' / f'2-inventor-rhino-{digest}'
+        atomic_json(new / 'ready.json', {'version':'2'})
+        shutil.copytree(template, new / 'payload/plugins/cad-toolkit')
+        name = 'cad-toolkit-inventor'
+        with patch.dict(os.environ, {'T3CODE_HOME':str(self.base / 't3')}), patch.object(manager, 'configure_rhino'):
+            manager.select_clients('t3')
+            manager.configure_plugin()
+            self.assertIn(str(old), manager.state['ai_entries']['t3']['servers'][name]['command'])
+            manager.setup(payload, ['inventor','rhino'])
+        state = Manager(manager.root).state
+        self.assertEqual(state['active'], {'inventor':str(new)})
+        self.assertEqual(state['auto_enable_pending'], ['rhino'])
+        client = state['ai_entries']['t3']
+        servers = json.loads(Path(client['path']).read_text(encoding='utf-8'))['mcpServers']
+        expected = str(new / 'envs/inventor/Scripts/python.exe')
+        self.assertEqual(client['servers'][name]['command'], expected)
+        self.assertEqual(servers[name]['command'], expected)
+        self.assertIn(expected, servers[name]['args'])
+        self.assertTrue(servers[name]['enabled'])
+        self.assertFalse(servers['cad-toolkit-rhino']['enabled'])
+
     def test_update_preserves_policy_and_settings(self):
         before=self.manager.config.load().unwrap()
         with patch('manager.processes',return_value=[]),patch.object(self.manager,'install',side_effect=self.prepare),patch.object(self.manager,'register_plugin'):

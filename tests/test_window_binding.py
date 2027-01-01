@@ -28,6 +28,7 @@ class WindowBindingTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="MCP 視窗 ")
         self.root = Path(self.temp.name)
         self.store = Store(self.root)
+        self.enterContext(patch("window_scan.valid", return_value=True))
         self.native = [window(), window(2)]
         self.windows = self.store.sync(self.native)
 
@@ -37,6 +38,19 @@ class WindowBindingTests(unittest.TestCase):
     def bind(self, number=0):
         request = self.store.request()
         return self.store.bind(request["request_id"], self.windows[number]["window_id"])
+
+    def test_upgrade_clears_pending_without_changing_owner(self):
+        original = self.bind()
+        with self.store.db() as db:
+            db.execute("UPDATE bindings SET pending='{}'")
+            db.execute("ALTER TABLE bindings DROP COLUMN superseded_by")
+            db.execute("ALTER TABLE bindings DROP COLUMN target_mode")
+        store = Store(self.root)
+        b = store.binding(original["id"])
+        self.assertEqual(b["target_mode"], "manual")
+        self.assertIsNone(b["pending"])
+        self.assertIsNone(b["superseded_by"])
+        self.assertFalse(store.panel()["confirmations"])
 
     def test_names_survive_toolkit_restart_and_document_rename(self):
         self.store.rename(self.windows[0]["window_id"], "造型工作台")
@@ -73,7 +87,11 @@ class WindowBindingTests(unittest.TestCase):
             except ValueError: return None
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             answers = list(pool.map(claim, requests))
-        self.assertEqual(sum(a is not None for a in answers), 1)
+        self.assertGreaterEqual(sum(a is not None for a in answers), 1)
+        with self.store.db() as db:
+            rows = db.execute("SELECT id,active,superseded_by FROM bindings").fetchall()
+            self.assertEqual(sum(row["active"] for row in rows), 1)
+            self.assertTrue(all(row["active"] or row["superseded_by"] in answers for row in rows))
 
     def test_cancel_expiry_legacy_plugin_and_failed_transfer_do_not_steal_window(self):
         old = self.bind()
@@ -94,14 +112,12 @@ class WindowBindingTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.store.binding(old["id"])
         self.assertEqual(self.store.binding(new["id"])["window_id"], old["window_id"])
 
-    def test_switch_away_and_back_requires_confirmation_and_stale_status_cannot_undo_it(self):
+    def test_switch_away_and_back_is_observed_and_stale_status_cannot_undo_it(self):
         binding = self.bind()
         changed = {"document_serial": 1, "document_epoch": 2, "document": "同名未儲存文件"}
         self.store.observe(binding["id"], changed)
         self.store.observe(binding["id"], {**changed, "document_epoch": 0})
-        self.assertEqual(json.loads(self.store.binding(binding["id"])["pending"])["document_epoch"], 2)
-        with self.assertRaises(ValueError): self.store.confirm(binding["id"], 1, 1)
-        self.store.confirm(binding["id"], 1, 2)
+        self.assertEqual(self.store.panel()["confirmations"], [])
         self.assertIsNone(self.store.binding(binding["id"])["pending"])
         self.assertEqual(self.store.binding(binding["id"])["document_epoch"], 2)
 
@@ -131,7 +147,7 @@ for line in sys.stdin:
   guard=json.loads(Path(os.environ['RHINO_MCP_GUARD_FILE']).read_text());port=os.environ['RHINO_MCP_PORT']
   native=json.loads((Path(os.environ['FIXTURE_ROOT'])/(port+'.json')).read_text())
   Path(os.environ['RHINO_MCP_GUARD_FILE']+'.observed').write_text(json.dumps(native))
-  bad=(guard['document_serial'],guard['document_epoch'],guard['instance_id'])!=(native['document_serial'],native['document_epoch'],native['instance_id'])
+  bad=guard['protocol']!=1 or any(guard[k]!=native[k] for k in ('instance_id','hwnd'))
   if not bad:
    time.sleep(.15)
    with (Path(os.environ['FIXTURE_ROOT'])/(port+'.commands')).open('a') as f:f.write('created\\n')
@@ -155,11 +171,11 @@ class RoutingIntegrationTests(unittest.TestCase):
     def test_one_mcp_router_routes_two_conversations_independently(self):
         a,b=self.bind(0),self.bind(1)
         schema=self.router.request("tools/list",{})["tools"]
-        self.assertIn("binding_id",schema[0]["inputSchema"]["required"])
+        self.assertNotIn("binding_id",schema[0]["inputSchema"]["required"])
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             calls=[pool.submit(self.router.request,"tools/call",{"name":"create_object","arguments":{"binding_id":x["id"],"secret":"do-not-log"}}) for x in (a,b)]
             answers=[f.result() for f in calls]
-        self.assertTrue(all(not x["isError"] for x in answers))
+        self.assertTrue(all(not x["isError"] for x in answers), answers)
         self.assertEqual({json.loads(x["content"][0]["text"])["port"] for x in answers},{"1999","2000"})
         self.assertEqual((self.root/"1999.commands").read_text(),"created\n")
         self.assertEqual((self.root/"2000.commands").read_text(),"created\n")
@@ -176,11 +192,12 @@ class RoutingIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(answer["content"][0]["text"])["binding_id"],binding["id"])
 
     def test_request_starts_rhino_before_waiting_for_a_window(self):
+        self.native = []
         starter=Mock(return_value={'state':'starting','message':'正在開啟 Rhino'})
         with patch('rhino_router.wake_ui'),patch('rhino_router.ensure_started',starter,create=True):
             answer=self.router.request('tools/call',{'name':'request_window_binding','arguments':{}})
         starter.assert_called_once_with(self.root,'rhino')
-        self.assertEqual(json.loads(answer['content'][0]['text'])['application']['state'],'starting')
+        self.assertEqual(json.loads(answer['content'][0]['text'])['state'],'starting')
 
     def test_missing_stale_and_released_handles_never_execute(self):
         a=self.bind()
@@ -194,16 +211,68 @@ class RoutingIntegrationTests(unittest.TestCase):
         self.assertIn("error",json.loads(cli.stdout))
         self.assertNotIn("Traceback",cli.stdout+cli.stderr)
 
-    def test_native_change_blocks_until_explicit_confirmation_without_replay(self):
-        a=self.bind()
-        changed={**self.native[0],"document_serial":22,"document_epoch":1}
-        (self.root/"1999.json").write_text(json.dumps(changed),encoding="utf-8")
-        call={"name":"create_object","arguments":{"binding_id":a["id"]}}
-        self.assertTrue(self.router.request("tools/call",call)["isError"])
-        self.assertFalse((self.root/"1999.commands").exists())
-        self.store.confirm(a["id"],22,1)
-        self.assertFalse((self.root/"1999.commands").exists(),"Confirmation must not replay the blocked command")
-        self.assertFalse(self.router.request("tools/call",call)["isError"])
+    def test_native_change_follows_document_but_never_changes_window(self):
+        a = self.bind()
+        changed = {**self.native[0], "document_serial": 22, "document_epoch": 1}
+        path = self.root / "1999.json"
+        path.write_text(json.dumps(changed))
+        call = {"name": "create_object", "arguments": {"binding_id": a["id"]}}
+        self.assertFalse(self.router.request("tools/call", call)["isError"])
+        self.assertEqual(self.store.binding(a["id"])["document_serial"], 22)
+        self.assertFalse(self.store.panel()["confirmations"])
+        path.write_text(json.dumps(dict(changed, hwnd=999)))
+        self.assertTrue(self.router.request("tools/call", call)["isError"])
+        self.assertEqual((self.root / "1999.commands").read_text(), "created\n")
+
+    def test_single_implicit_named_reclaim_and_busy(self):
+        self.native = self.native[:1]
+        with patch("rhino_router.wake_ui") as wake:
+            self.assertFalse(self.router.call("create_object", {})["isError"])
+            old = self.store.windows()[0]["binding"]["id"]
+            first = self.router.call("request_window_binding", {"window_name": "Rhino 01"})
+            named = json.loads(first["content"][0]["text"])
+            self.assertEqual(named["state"], "bound")
+            self.assertNotEqual(old, named["binding_id"])
+            self.assertFalse(self.router.call("create_object", {})["isError"])
+            self.assertEqual(self.store.windows()[0]["binding"]["id"], old)
+            self.assertFalse(self.router.call("create_object", {"binding_id": named["binding_id"]})["isError"])
+            with self.store.db() as db:
+                db.execute("UPDATE bindings SET busy=? WHERE active=1", (os.getpid(),))
+            reply = self.router.request("tools/call", {"name":"request_window_binding"})
+            self.assertIn("CAD_BUSY", reply["content"][0]["text"])
+            with patch("rhino_instances.process_start", return_value=None):
+                self.assertFalse(self.router.call("request_window_binding", {})["isError"])
+            wake.assert_not_called()
+
+    def test_picker_only_for_ambiguous_request(self):
+        with patch("rhino_router.wake_ui") as wake:
+            reply = self.router.call("request_window_binding", {"open_picker": True})
+            self.assertEqual(json.loads(reply["content"][0]["text"])["state"], "pending")
+            wake.assert_called_once()
+            direct = self.router.call("request_window_binding", {"window_name":"Rhino 02"})
+            self.assertEqual(json.loads(direct["content"][0]["text"])["window_id"], self.windows[1]["window_id"])
+            wake.assert_called_once()
+            self.assertTrue(self.router.call("create_object", {})["isError"])
+
+    def test_candidates_match_list_and_state_without_picker(self):
+        for w in self.native:
+            w.update(document=f'{w["pid"]}.3dm', documentPath=f'D:/{w["pid"]}.3dm')
+        schema = {t["name"]:t for t in self.router.request("tools/list", {})["tools"]}
+        self.assertTrue(schema["list_windows"]["annotations"]["readOnlyHint"])
+        self.assertFalse(schema["request_window_binding"]["inputSchema"]["properties"]["open_picker"]["default"])
+        with patch("rhino_router.wake_ui") as wake, patch("cad_launch.processes", return_value=[1, 2]):
+            windows = json.loads(self.router.call("list_windows", {})["content"][0]["text"])["windows"]
+            self.assertEqual([w["window_name"] for w in windows], ["Rhino 01", "Rhino 02"])
+            self.assertEqual(windows[1]["documentPath"], "D:/2.3dm")
+            self.assertEqual(json.loads(self.router.call("get_application_state", {})["content"][0]["text"])["windows"], windows)
+            for name in ("request_window_binding", "create_object"):
+                result = self.router.call(name, {})
+                self.assertEqual(result["isError"], name == "create_object")
+                value = json.loads(result["content"][0]["text"])
+                self.assertEqual((value["state"], value["code"]), ("choose_window", "SELECT_TARGET"))
+                self.assertEqual(value["windows"], windows)
+            self.assertFalse(self.store.panel()["requests"])
+            wake.assert_not_called()
 
     def test_transfer_waits_for_inflight_then_old_queued_calls_are_rejected(self):
         a=self.bind()
@@ -213,8 +282,7 @@ class RoutingIntegrationTests(unittest.TestCase):
             deadline=time.monotonic()+3
             while not self.store.binding(a["id"])["busy"] and time.monotonic()<deadline:time.sleep(.01)
             request=self.store.request()["request_id"]
-            with window_lock(self.root,a["window_id"]):
-                new=self.store.bind(request,a["window_id"],a["id"])
+            new=self.store.bind(request,a["window_id"],a["id"])
             self.assertFalse(running.result()["isError"])
         self.assertTrue(self.router.request("tools/call",call)["isError"])
         self.assertFalse(self.router.request("tools/call",{"name":"create_object","arguments":{"binding_id":new["id"]}})["isError"])

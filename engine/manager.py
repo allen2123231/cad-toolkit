@@ -13,6 +13,7 @@ import copy
 
 sys.path.insert(0, str(Path(__file__).parent / "vendor"))
 from common import COMPONENTS, SKILLS, atomic_json, atomic_text, extract_zip, install_lock, read_json, run, sha256, within
+from ai_clients import locations, synchronize
 from probe import Client
 from experience import Cancelled, friendly_error, outcome
 from component_state import prepared_targets,component_ready
@@ -41,11 +42,9 @@ def find_codex():
 
 def processes(name):
     if os.name != "nt": return []
-    import csv, io
+    from cad_products import running_executables
     names=('acad.exe','acadlt.exe') if name.casefold()=='acad.exe' else (name,)
-    output = run(["tasklist.exe", "/FO", "CSV", "/NH"])
-    return [{"name": row[0], "pid": row[1]} for row in csv.reader(io.StringIO(output))
-            if len(row) > 1 and row[0].casefold() in {n.casefold() for n in names}]
+    return [{"name": exe, "pid": str(pid)} for exe, pid in running_executables(names)]
 
 def mcp_command(version_dir, component):
     version_dir = Path(version_dir)
@@ -63,7 +62,8 @@ def mcp_command(version_dir, component):
 def mcp_env(root):
     env = os.environ.copy()
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", AUTOCAD_MCP_BACKEND="file_ipc",
-               AUTOCAD_MCP_IPC_DIR=str(Path(root) / "ipc"), AUTOCAD_MCP_IPC_TIMEOUT="8")
+               AUTOCAD_MCP_IPC_DIR=str(Path(root) / "ipc"), AUTOCAD_MCP_IPC_TIMEOUT="45",
+               AUTOCAD_MCP_IPC_LONG_TIMEOUT="300")
     return env
 
 def plugin_files(destination, template, commands, version, env, history_root=None):
@@ -82,12 +82,16 @@ def plugin_files(destination, template, commands, version, env, history_root=Non
         if history_root:
             tools_dir = destination / "tools"
             tools_dir.mkdir(exist_ok=True)
-            for helper in ("relay.py", "history.py", "rhino_instances.py", "rhino_router.py", "window_store.py", "window_scan.py", "probe.py", "cad_launch.py","cad_products.py","autocad_channel.py","autocad_context.py","autocad_access.py"):
+            for helper in ("relay.py", "history.py", "rhino_instances.py", "rhino_router.py",
+                           "window_store.py", "window_scan.py", "probe.py", "cad_launch.py", "cad_dialog.py", "autocad_snapshot.py",
+                           "cad_products.py", "autocad_channel.py", "autocad_context.py",
+                           "autocad_access.py", "autocad_session.py", "autocad_recover.py",
+                           "autocad_setup.py", "autocad_review.py", "common.py"):
                 shutil.copy2(Path(__file__).with_name(helper), tools_dir / helper)
             python = Path(cmd[0]).with_name("python.exe")
             cmd = [str(python), "-X", "utf8", str(tools_dir / "relay.py"), "--root", str(history_root), "--component", name, "--", *cmd]
         value = {"command": cmd[0], "args": cmd[1:], "env": {key: env[key] for key in (
-            "PYTHONUTF8", "PYTHONIOENCODING", "AUTOCAD_MCP_BACKEND", "AUTOCAD_MCP_IPC_DIR", "AUTOCAD_MCP_IPC_TIMEOUT")}}
+            "PYTHONUTF8", "PYTHONIOENCODING", "AUTOCAD_MCP_BACKEND", "AUTOCAD_MCP_IPC_DIR", "AUTOCAD_MCP_IPC_TIMEOUT", "AUTOCAD_MCP_IPC_LONG_TIMEOUT")}}
         compatible[name] = value
         portable[name] = {"type": "stdio", **value}
     atomic_json(destination / "mcp.json", {"$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json", "mcpServers": portable})
@@ -124,7 +128,7 @@ class ConfigEditor:
             if component in text and config.get("enabled", True): result.append(name)
         return result
 
-    def set_policy(self, enabled, originals):
+    def set_policy(self, enabled, originals, *, plugin_enabled=None):
         doc = self.load()
         for component in enabled:
             for name in self.conflicts(doc, component):
@@ -133,7 +137,10 @@ class ConfigEditor:
                                            "identity": {k: v for k, v in doc["mcp_servers"][name].items() if k != "enabled"}})
                 doc["mcp_servers"][name]["enabled"] = False
         plugin = doc.setdefault("plugins", {}).setdefault("cad-toolkit@cad-toolkit-local", {})
-        if enabled: plugin["enabled"] = True
+        if plugin_enabled is not None:
+            plugin["enabled"] = plugin_enabled
+        elif enabled:
+            plugin["enabled"] = True
         policy = plugin.setdefault("mcp_servers", {})
         for c in COMPONENTS: policy.setdefault(c, {})["enabled"] = c in enabled
         self.save(doc)
@@ -164,7 +171,23 @@ class Manager:
 
     def prepared(self):return prepared_targets(self.root,self.state)
 
+    @property
+    def clients(self):
+        return getattr(self, "requested_clients", set(self.state.get("ai_clients", ["codex"])))
+
+    def select_clients(self, selection):
+        clients = {c.strip() for c in selection.split(",") if c.strip()}
+        if not clients.issubset({"codex", *locations()}):
+            raise ValueError("請選擇有效的 AI 平台")
+        if "codex" in clients and not self.state.get("plugin_registered"):
+            find_codex()
+        self.requested_clients = clients
+
     def enabled_components(self,components):
+        if "codex" not in self.clients:
+            return set(components)
+        if "codex" not in self.state.get("ai_clients", ["codex"]):
+            return set(components).intersection(self.state.get("codex_components", components))
         policy=self.config.load().get('plugins',{}).get('cad-toolkit@cad-toolkit-local',{}).get('mcp_servers',{})
         return {c for c in components if policy.get(c,{}).get('enabled',True)}
 
@@ -262,24 +285,26 @@ class Manager:
         self.state["candidate"] = {"path": str(target), "selected": selected, "version": version}
         self.save()
         # Cancellation is deferred during the configuration transaction.
-        emit("正在完成 Plugin 設定，請等候完成；這個階段不能中斷。", step="configure", cancellable=False)
+        emit("正在完成元件設定，請稍候。", step="configure", cancellable=False)
         if setup: self.register_windows(Path(setup))
         # Install the Plugin with new servers disabled; existing CAD MCPs keep running.
         if not defer_plugin:
             self.register_plugin(self.state["active"], str(target), set(self.state["active"]))
-        emit("元件安裝完成。請完成 CAD 端設定並診斷，通過後再切換 Plugin。", candidate=self.state["candidate"],
+        emit("元件安裝完成。正在準備 CAD 連線與 AI 平台設定。", candidate=self.state["candidate"],
              autocad_lisp=str(target / "autocad/mcp_dispatch.lsp"), rhino_plugin=str(target / "payload/cad/rhino/rhinomcp.rhp"))
 
-    def configure_plugin(self):
+    def configure_plugin(self, active=None):
         candidate = self.state.get('candidate')
         prepared=self.prepared()
         template=(candidate or {}).get('path') or next(iter(prepared.values()),None)
         if not template:
             raise RuntimeError('請先完成連線工具安裝。')
         self.checkpoint()
-        emit('正在安裝 Plugin，完成前請勿關閉。', step='configure', cancellable=False)
-        self.register_plugin(self.state['active'], template, self.enabled_components(self.state['active']))
-        emit('Plugin 已安裝。新元件保持停用，請先逐套檢查連線。', step='plugin', outcome='completed')
+        emit('正在設定 AI 平台，完成前請勿關閉。', step='configure', cancellable=False)
+        if active is None:
+            active = self.state['active']
+        self.register_plugin(active, template, self.enabled_components(active))
+        emit('AI 平台已設定。新元件通過連線檢查後就會啟用。', step='plugin', outcome='completed')
 
     def setup(self, payload, selected, setup=None):
         failure=None
@@ -293,23 +318,36 @@ class Manager:
             selected=completed;failure=exc
             if setup:self.register_windows(Path(setup),read_json(Path(payload)/'bundle.json')['version'])
         pending = set(self.state.get('auto_enable_pending', []))
+        active = dict(self.state['active'])
+        prepared = self.prepared()
         for component in selected:
+            # A reinstall replaces the existing launch path even if the CAD
+            # application is open and its native bridge needs a later restart.
+            if component in active:
+                active[component] = prepared[component]
+                pending.discard(component)
             try:
                 if component == 'autocad': self.configure_autocad()
                 elif component == 'rhino': self.configure_rhino()
-                pending.add(component)
+                if component not in active:
+                    pending.add(component)
             except Exception as exc:
                 pending.discard(component)
                 emit(f'{component} 元件已安裝，連線設定需要處理。', step='setup', component=component,
                      outcome='needs_action', next_action=getattr(exc,'user_message',str(exc)),details=str(exc))
-        self.configure_plugin()
+        self.configure_plugin(active)
+        self.state['active'] = active
         self.state['auto_enable_pending'] = sorted(pending)
         self.save()
         if failure is not None:
             emit('部分元件安裝失敗；已完成的 MCP 與原有安裝均已保留，可只重試失敗的元件。',step='setup',outcome='needs_action')
             raise failure
-        message = ('安裝完成。開啟 AutoCAD 並載入圖面後，請在 MCP 狀態按「重新檢查」完成啟用。'
-                   if 'autocad' in selected else '安裝完成。開啟軟體後會自動檢查並啟用連線。')
+        if all(c in active for c in selected):
+            message = '已更新啟用中的元件。請重新啟動 AI 平台以套用新版。'
+        elif 'autocad' in pending:
+            message = '安裝完成。開啟 AutoCAD 並載入圖面後，請在 MCP 狀態按「重新檢查」完成啟用。'
+        else:
+            message = '安裝完成。開啟軟體後會自動檢查並啟用連線。'
         emit(message, step='setup', outcome='completed')
 
     def configure_rhino(self):
@@ -358,7 +396,7 @@ class Manager:
             if error or not recovery or recovery.get('frame')!=identity(frame) or recovery.get('document',{}).get('id')!=(context or {}).get('document',{}).get('id'):
                 raise RuntimeError('保留原視窗更新需要唯一且閒置的 AutoCAD，以及對應目前圖面的中斷紀錄。')
         before = copy.deepcopy(self.state)
-        policy = copy.deepcopy(self.config.load().get('plugins', {}).get('cad-toolkit@cad-toolkit-local', {}))
+        policy = copy.deepcopy(self.config.load().get('plugins', {}).get('cad-toolkit@cad-toolkit-local', {})) if "codex" in self.clients else {}
         backup = self.root / 'backups' / ('update-' + dt.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
         backup.mkdir(parents=True)
         atomic_json(backup / 'state.json', before)
@@ -370,6 +408,7 @@ class Manager:
             with sqlite3.connect(self.root / 'windows.sqlite3') as src, sqlite3.connect(backup / 'windows.sqlite3') as dst: src.backup(dst)
         enabled = {c for c in selected if policy.get('mcp_servers', {}).get(c, {}).get('enabled', c in before['active'])}
         def restore_policy():
+            if "codex" not in self.clients: return
             doc = self.config.load()
             doc.setdefault('plugins', {})['cad-toolkit@cad-toolkit-local'] = copy.deepcopy(policy)
             self.config.save(doc)
@@ -390,7 +429,11 @@ class Manager:
             if 'autocad' in selected:
                 self.configure_autocad()
         except Exception:
-            self.state = before
+            # Roll back external launch paths using the just-written ownership record.
+            written_entries = self.state.get("ai_entries")
+            self.state = copy.deepcopy(before)
+            if written_entries:
+                self.state["ai_entries"] = written_entries
             self.save()
             try:
                 old = (before.get('candidate') or {}).get('path') or next(iter(before['active'].values()), None)
@@ -406,7 +449,7 @@ class Manager:
                 self.state = before
                 self.save()
             raise
-        emit('更新完成。原安裝位置、啟用設定、視窗名稱與指令紀錄已保留，請重新啟動 Codex。', step='update', outcome='completed', backup=str(backup))
+        emit('更新完成。原安裝位置、啟用設定、視窗名稱與指令紀錄已保留，請重新啟動 AI 平台。', step='update', outcome='completed', backup=str(backup))
 
     def autocad_setup_exe(self):
         return Path(os.environ.get("MCP_TOOLKIT_SETUP_EXE", str(self.root / "McpToolkit.exe")))
@@ -516,8 +559,10 @@ class Manager:
             except Exception as e: status["message"] = str(e)
             finally:
                 enabled = self.state['active'].get(c) == target and self.state.get('plugin_registered', False)
-                policy = self.config.load().get('plugins', {}).get('cad-toolkit@cad-toolkit-local', {})
+                policy = self.config.load().get('plugins', {}).get('cad-toolkit@cad-toolkit-local', {}) if "codex" in self.clients else {}
                 enabled = enabled and policy.get('enabled', True) and policy.get('mcp_servers', {}).get(c, {}).get('enabled', False)
+                if self.state.get("ai_entries") and self.state["active"].get(c) == target:
+                    enabled = True
                 status.update(outcome(c, status, enabled))
                 emit(f"{c}：{status.get('message', '檢查完成')}", step="diagnose", component=c, result=status,
                      outcome="completed" if status['ready'] else "needs_action", error_code=None if status['ready'] else status['code'], next_action=status['next_action'])
@@ -528,6 +573,7 @@ class Manager:
     def register_plugin(self, mapping, template_target, enabled):
         marketplace = self.root / "marketplace"
         candidate = self.state.get("candidate")
+        mapping_active = set(mapping)
         mapping={**self.prepared(),**mapping}
         commands = {c: mcp_command(path, c) for c, path in mapping.items()}
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S%f")
@@ -538,13 +584,31 @@ class Manager:
             "interface": {"displayName": "MCP Toolkit"}, "plugins": [{"name": "cad-toolkit",
                 "source": {"source": "local", "path": "./plugins/cad-toolkit"},
                 "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}, "category": "Productivity"}]})
+        inline = self.state.get("plugin_registered") and hasattr(self, "requested_clients")
+        if "codex" in self.clients and not inline:
+            self.register_codex(marketplace, enabled)
+        if self.clients - {"codex"} or self.state.get("ai_entries"):
+            definitions = read_json(marketplace / "plugins/cad-toolkit/.mcp.json")["mcpServers"]
+            synchronize(self.state, self.clients, definitions, mapping_active)
+        if inline:
+            checked = "codex" in self.clients
+            if not checked and "codex" in self.state.get("ai_clients", ["codex"]):
+                policy = self.config.load().get("plugins", {}).get("cad-toolkit@cad-toolkit-local", {})
+                servers = policy.get("mcp_servers", {})
+                self.state["codex_components"] = sorted(
+                    c for c in mapping_active if servers.get(c, {}).get("enabled", True))
+            self.config.set_policy(enabled if checked else set(), self.state["originals"], plugin_enabled=checked)
+        self.state["ai_clients"] = sorted(self.clients)
+        self.state["plugin_candidate_path"] = candidate['path'] if candidate else template_target
+        self.save()
+
+    def register_codex(self, marketplace, enabled):
         self.config.set_policy(enabled, self.state["originals"])
         self.save()  # Persist restoration data before any external command.
         cli = find_codex()
         run([cli, "plugin", "marketplace", "add", str(marketplace)], timeout=60)
         run([cli, "plugin", "add", "cad-toolkit@cad-toolkit-local"], timeout=90)
         self.state["plugin_registered"] = True
-        self.state["plugin_candidate_path"] = candidate['path'] if candidate else template_target
         self.save()
 
     def activate(self, selected):
@@ -567,11 +631,12 @@ class Manager:
             self.state['auto_enable_pending'] = [c for c in self.state.get('auto_enable_pending', []) if c not in selected]
             self.save()
         except Exception:
-            self.config.restore_originals(self.state["originals"])
-            self.config.set_policy(set(previous), self.state["originals"])
+            if "codex" in self.clients:
+                self.config.restore_originals(self.state["originals"])
+                self.config.set_policy(set(previous), self.state["originals"])
             if previous: self.register_plugin(previous, next(iter(previous.values())), set(previous))
             raise
-        emit("Plugin 已切換。請在 Codex 開啟新對話驗證工具；目前對話不會熱更新。", active=desired)
+        emit("設定已切換。請在 AI 平台開啟新對話驗證工具；目前對話不會熱更新。", active=desired)
 
     def rollback(self):
         previous = self.state.get("previous")
@@ -589,13 +654,16 @@ class Manager:
             install_bundle(previous["autocad"], self.autocad_setup_exe(), self.root)
         self.checkpoint()
         emit("正在還原設定，請等候完成。", step="configure", cancellable=False)
-        self.config.restore_originals(self.state["originals"])
-        self.config.set_policy(set(previous), self.state["originals"])
+        if self.state.get("originals"):
+            self.config.restore_originals(self.state["originals"])
+            self.config.set_policy(set(previous), self.state["originals"])
         if previous: self.register_plugin(previous, next(iter(previous.values())), set(previous))
+        if not previous and self.state.get("ai_entries"):
+            self.register_plugin({}, next(iter(self.prepared().values())), set())
         self.state["previous"], self.state["active"] = self.state["active"], previous
         self.state['auto_enable_pending'] = []
         self.save()
-        emit("已還原上一組 MCP 設定；請重新啟動 Codex 對話。", active=previous)
+        emit("已還原上一組 MCP 設定；請在 AI 平台開啟新對話。", active=previous)
 
     def remove_component(self, selected):
         if len(selected)!=1 or selected[0] not in COMPONENTS:
@@ -628,7 +696,9 @@ class Manager:
         if self.state.get('candidate'):
             self.state['candidate']['selected']=[c for c in self.state['candidate'].get('selected',[]) if c!=component]
         self.state['auto_enable_pending']=[c for c in self.state.get('auto_enable_pending',[]) if c!=component]
-        self.config.set_policy(enabled,self.state['originals']);self.save()
+        if "codex" in self.clients:
+            self.config.set_policy(enabled,self.state["originals"])
+        self.save()
         self.register_plugin(self.state.get('active',{}),prepared[component],enabled)
         native={'removed':[],'preserved':[]}
         if component=='autocad':
@@ -642,7 +712,7 @@ class Manager:
             self.state['component_removals'].pop(component,None);self.save()
         # Immutable version caches may be shared by other MCPs or an existing
         # Codex process. Full Toolkit uninstall owns their eventual deletion.
-        emit('這套 MCP 已解除安裝；其他 MCP、Toolkit 與工作文件已保留。請重新啟動 Codex，讓既有對話卸載舊工具。',
+        emit('這套 MCP 已解除安裝；其他 MCP、Toolkit 與工作文件已保留。請重新啟動 AI 平台，讓既有對話卸載舊工具。',
              outcome='needs_action' if native['preserved'] else 'completed',backup=str(backup),preserved=native['preserved'])
 
     def uninstall(self):
@@ -665,13 +735,18 @@ class Manager:
         if target:
             from autocad_setup import remove_bundle
             remove_bundle(target, self.autocad_setup_exe(), self.root)
-        self.config.set_policy(set(), self.state["originals"])
+        if self.state.get("ai_entries"):
+            synchronize(self.state, set(), {}, set())
+            self.save()
+        if "codex" in self.clients:
+            self.config.set_policy(set(), self.state["originals"])
         if self.state.get("plugin_registered"):
             cli = find_codex()
             run([cli, "plugin", "remove", "cad-toolkit@cad-toolkit-local"], timeout=60)
             run([cli, "plugin", "marketplace", "remove", "cad-toolkit-local"], timeout=60)
             self.state["plugin_registered"] = False
-        self.config.restore_originals(self.state["originals"])
+        if self.state.get("originals"):
+            self.config.restore_originals(self.state["originals"])
         from uninstall_cleanup import remove_rhino
         native = remove_rhino(targets, backup)
         atomic_json(backup / 'native-removal.json', native)
@@ -718,6 +793,7 @@ def main():
     parser.add_argument("--active", action="store_true")
     parser.add_argument("--live-autocad",action="store_true",help="Development: runtime-only maintenance of a fenced, idle AutoCAD instance")
     parser.add_argument("--cancel-file")
+    parser.add_argument("--clients")
     args = parser.parse_args()
     selected = list(dict.fromkeys(args.components.split(",")))
     if not selected or not set(selected).issubset(COMPONENTS): parser.error("請選擇有效的 CAD 元件")
@@ -725,6 +801,8 @@ def main():
         with install_lock(args.root):
             manager = Manager(args.root)
             manager.rhino_exe = args.rhino_exe
+            if args.clients is not None and args.action in ("setup", "configure_plugin"):
+                manager.select_clients(args.clients)
             if args.cancel_file:
                 marker = Path(args.cancel_file).resolve()
                 if marker.parent != manager.root: raise ValueError('取消標記必須位於安裝目錄')

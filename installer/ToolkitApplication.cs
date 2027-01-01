@@ -19,10 +19,8 @@ public sealed class ToolkitApplication : IDisposable
     ManagerWindow? manager;
     TrayPanel? popup;
     InstallWindow? wizard;
-    WindowPicker? picker;
-    AutoCadRecoveryWindow? recovery;
     readonly CadInputOverlay? inputOverlay;
-    string? shownRecovery;
+    string balloonPage="settings";
     readonly HashSet<string> shownRequests=new();
     bool exiting;
     readonly bool installer;
@@ -35,20 +33,33 @@ public sealed class ToolkitApplication : IDisposable
         tray=new System.Windows.Forms.NotifyIcon{Text="MCP Toolkit · 正在檢查",Icon=ToolkitVisuals.TrayIcon(false),Visible=!installer};
         var menu=new System.Windows.Forms.ContextMenuStrip();menu.Items.Add("MCP 狀態",null,(_,_)=>TogglePopup());menu.Items.Add("MCP 管理",null,(_,_)=>ShowManager("mcps"));menu.Items.Add("完整管理",null,(_,_)=>ShowManager("overview"));menu.Items.Add("設定與更新",null,(_,_)=>ShowManager("settings"));menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());menu.Items.Add("結束 MCP Toolkit",null,(_,_)=>Exit());tray.ContextMenuStrip=menu;
         tray.MouseClick+=(_,e)=>{if(e.Button==System.Windows.Forms.MouseButtons.Left)TogglePopup();};tray.DoubleClick+=(_,_)=>ShowManager("overview");
-        tray.BalloonTipClicked+=(_,_)=>ShowManager("settings");
-        host.Updates.Notify+=version=>app.Dispatcher.BeginInvoke(()=>{tray.BalloonTipTitle="MCP Toolkit 有新版本";tray.BalloonTipText=version+" 已推出，點此查看內容並更新。";tray.ShowBalloonTip(8000);});
-        host.Changed+=()=>{var old=tray.Icon;tray.Icon=ToolkitVisuals.TrayIcon(host.Connected);old?.Dispose();tray.Text="MCP Toolkit · "+host.Rows.Count(r=>ExperienceState.Text(r,"code")=="READY")+" 套可以使用";};
-        if(!installer)inputOverlay=new CadInputOverlay(host,ShowRecovery);
-        host.WindowsChanged+=()=>{
-            if(host.WindowPanel.TryGetProperty("autocad_recovery",out var state)&&state.TryGetProperty("recovery",out var interrupted)&&interrupted.ValueKind==System.Text.Json.JsonValueKind.Object){
-                string id=ExperienceState.Text(interrupted,"request_id");
-                if(id!=shownRecovery){shownRecovery=id;if(inputOverlay?.HasReviewTarget()!=true)ShowRecovery();}
-            }else shownRecovery=null;
-            var ids=host.WindowPanel.GetProperty("requests").EnumerateArray().Select(r=>ExperienceState.Text(r,"id")).Concat(host.WindowPanel.GetProperty("confirmations").EnumerateArray().Select(r=>ExperienceState.Text(r,"id")+":"+r.GetProperty("context").GetProperty("document_epoch").ToString())).ToArray();
-            shownRequests.RemoveWhere(id=>!ids.Contains(id));
-            bool fresh=false;foreach(string id in ids)if(shownRequests.Add(id))fresh=true;
-            if(fresh){picker??=CreatePicker();picker.Show();picker.Activate();}
+        tray.BalloonTipClicked+=(_,_)=>ShowManager(balloonPage);
+        host.Updates.Notify+=version=>app.Dispatcher.BeginInvoke(()=>{balloonPage="settings";tray.BalloonTipTitle="MCP Toolkit 有新版本";tray.BalloonTipText=version+" 已推出，點此查看內容並更新。";tray.ShowBalloonTip(8000);});
+        bool connected=false;
+        host.Changed+=()=>{
+            int ready=host.Rows.Count(r=>ExperienceState.Text(r,"code")=="READY");
+            if(connected!=(ready>0)){
+                connected=ready>0;
+                var old=tray.Icon;tray.Icon=ToolkitVisuals.TrayIcon(connected);old?.Dispose();
+            }
+            tray.Text="MCP Toolkit · "+ready+" 套可以使用";
         };
+        if(!installer){
+            inputOverlay=new CadInputOverlay(host);
+            host.WindowsChanged+=()=>{
+                var requests=WorkspaceData.Requests(host);
+                bool fresh=false;
+                foreach(var request in requests){
+                    string id=ExperienceState.Text(request,"id");
+                    if(id.Length>0&&shownRequests.Add(id))fresh=true;
+                }
+                if(!fresh||exiting||popup?.IsVisible==true||manager is {IsVisible:true,WindowState:not WindowState.Minimized})return;
+                balloonPage="overview";
+                tray.BalloonTipTitle="請選擇 CAD 視窗";
+                tray.BalloonTipText="對話正在等待連線，按這裡選擇要操作的視窗。";
+                tray.ShowBalloonTip(8000);
+            };
+        }
         if(args.Contains("--uninstall")){var removal=new UninstallWindow(root);removal.Closed+=(_,_)=>Exit();removal.Show();}
         else if(installer||args.Any(a=>a=="--setup"||a=="--update"||a.StartsWith("--components=")))ShowSetup(null,null);
         else if(!args.Contains("--background")){
@@ -65,12 +76,6 @@ public sealed class ToolkitApplication : IDisposable
             }
         }
     }
-    WindowPicker CreatePicker(){var view=new WindowPicker(host);view.Closed+=(_,_)=>picker=null;return view;}
-    void ShowRecovery(){
-        if(exiting)return;
-        if(recovery==null){recovery=new AutoCadRecoveryWindow(host);recovery.Closed+=(_,_)=>recovery=null;}
-        recovery.Show();recovery.Activate();
-    }
     void TogglePopup(){if(popup?.IsVisible==true){popup.Hide();return;}popup??=new TrayPanel(host,ShowManager);popup.ShowNearTray();}
     void ShowManager(string page){
         if(exiting)return;
@@ -80,7 +85,7 @@ public sealed class ToolkitApplication : IDisposable
     void HideManager(object? sender,System.ComponentModel.CancelEventArgs e){if(!exiting){e.Cancel=true;manager?.Hide();}}
     void ShowSetup(string? kind,int? step){
         if(wizard!=null){wizard.Show();wizard.Activate();return;}
-        wizard=new InstallWindow(host,kind,args.Contains("--apply-update"));wizard.Closed+=async(_,_)=>{
+        wizard=new InstallWindow(host,kind,args.Contains("--apply-update"),clientsOnly:step==5);wizard.Closed+=async(_,_)=>{
             string? installed=wizard?.ResumeRoot;wizard=null;
             if(installed!=null&&(installer||!string.Equals(installed,host.Root,StringComparison.OrdinalIgnoreCase))){
                 var start=new System.Diagnostics.ProcessStartInfo(Path.Combine(installed,"McpToolkit.exe")){UseShellExecute=true};start.ArgumentList.Add("--root="+installed);System.Diagnostics.Process.Start(start);Exit();return;
@@ -89,7 +94,7 @@ public sealed class ToolkitApplication : IDisposable
             if(File.Exists(Path.Combine(host.Root,"state.json"))){await host.Refresh();ShowManager("overview");}else Exit();
         };wizard.Show();wizard.Activate();
     }
-    async void Exit(){if(wizard!=null){var closing=wizard;closing.Close();if(closing.IsVisible)return;}if(!installer)try{await host.Run("clear-window-titles");}catch(Exception){}exiting=true;manager?.Close();popup?.Close();picker?.Close();recovery?.Close();app.Shutdown();}
+    async void Exit(){if(wizard!=null){var closing=wizard;closing.Close();if(closing.IsVisible)return;}if(!installer)try{await host.Run("clear-window-titles");}catch(Exception){}exiting=true;manager?.Close();popup?.Close();app.Shutdown();}
     public void Dispose(){exiting=true;inputOverlay?.Dispose();waiter.Unregister(null);activate.Dispose();manageWaiter?.Unregister(null);manageActivate?.Dispose();tray.Visible=false;var icon=tray.Icon;tray.Dispose();icon?.Dispose();host.Dispose();}
     public static string Root(string[] args)=>InstallLocation.Resolve(args);
     public static string Identity(string root)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(root.ToUpperInvariant())))[..20];

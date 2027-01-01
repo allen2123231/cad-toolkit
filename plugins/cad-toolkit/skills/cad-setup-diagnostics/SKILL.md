@@ -13,8 +13,14 @@ description: 檢查 CAD Toolkit 安裝、AutoCAD／Inventor／Rhino MCP 連線�
 
 使用安裝管理程式的唯讀診斷。AutoCAD 必須是 `file_ipc` 並能讀取圖面資訊；離線 `ezdxf` 不能代表實機連線。Python 與 LISP 的 IPC 路徑必須相同。
 
-Rhino 若尚未綁定，先呼叫一次 `request_window_binding`，讓使用者在 Toolkit 彈出面板選窗；使用 `get_window_binding(request_id)` 取得這段對話的 `binding_id`。接著帶著該識別呼叫 `describe_capabilities`、`get_document_summary`，確認外掛與服務版本一致。等待選擇時不要重複要求或密集輪詢。
+AutoCAD 與 Rhino 只有一個視窗時自動連線。多視窗時查看 `list_windows()` 或 `SELECT_TARGET`、`request_window_binding()` 回傳的 `windows`，依 `document` 和 `documentPath` 比對工作目標。能唯一辨識時直接呼叫 `request_window_binding(window_name="Rhino 01")`，換成實際視窗名稱。只有無法判斷時才在 AI 對話內列出各 `window_name`、檔名及必要路徑供使用者選擇，再依回答綁定。不要請使用者開啟 Toolkit 選窗。僅在使用者明確要求桌面選窗時使用 `open_picker=true`，並以同一個 `request_id` 查詢 `get_window_binding`。Rhino 後續操作要帶上回傳的 `binding_id`，再呼叫 `describe_capabilities` 與 `get_document_summary` 核對版本及文件。
+
+AutoCAD／LT 回傳 `RECOVERY_REQUIRED` 時，不要求使用者點選 Toolkit。先用 `get_recovery_state` 確認中斷的 `request_id`、視窗與圖面，再以 `drawing.info`、`entity.list`、`layer.list` 或 `block.list` 唯讀核對變更是否生效。呼叫 `unlock_recovery(request_id=...)` 讓原生橋接隔離舊指令並自動解除寫入暫停。解除後再次讀回，只繼續已確認安全的新工作。絕不重送逾時指令，回覆時說明核對結果及仍無法確認的部分。遇到 `CAD_BUSY` 時先檢查是否有彈窗，若無則等待指令結束，不代為取消。
+
+AutoCAD、Inventor 或 Rhino 被彈窗擋住時，可直接用 `inspect_cad_dialog(window_name=...)` 檢查指定視窗，Rhino 可帶原 `binding_id`。這在 `CAD_BUSY` 或 `RECOVERY_REQUIRED` 期間也可使用，處理彈窗不會解除復原保護。第 1 級的自動處理依 `settings.auto_dismiss_low_risk` 決定。停用時不主動代點。
+
+第 1 級僅依 `recommended_action` 呼叫 `respond_cad_dialog(dialog_token=..., button=..., selection=...)`，沒有選項時省略 `selection`，沒有建議動作時不猜測。第 2 級（含安全警告、覆寫及未知對話框）先在對話內列出完整路徑與選項，取得明確同意後才加上 `confirmed_by_user=true`。第 3 級（未儲存變更、授權或登入）禁止代點，請使用者親自處理。遇到 `DIALOG_CHANGED` 重新檢查，不沿用舊決定。
 
 Inventor 先確認現有程序與文件。Toolkit 管理的版本只附加既有實例；其他獨立安裝版本的 `connect` 仍可能啟動軟體。授權元件異常時回報阻擋原因，避免重複啟動。
 
-診斷不得改動、儲存或關閉文件。回報文件路徑、類型、單位及未儲存狀態；取不到的欄位標示未知。Rhino 依獨立視窗名稱選擇，不以檔案、PID 或端口命名。文件切換時由使用者在 Toolkit 確認後才繼續修改。AutoCAD、Inventor 此階段的多視窗清單僅提供命名與定位，尚未支援多視窗對話路由；不能聲稱選取清單已切換 MCP 目標。
+診斷不得改動、儲存或關閉文件。回報文件路徑、類型、單位及未儲存狀態；取不到的欄位標示未知。Rhino 依獨立視窗名稱選擇，不以檔案、PID 或端口命名。AutoCAD 與 Rhino 在同視窗切換文件不需要確認，需重新讀取文件身分。Inventor 視窗清單僅提供命名與定位，不能聲稱選取清單已切換 MCP 目標。

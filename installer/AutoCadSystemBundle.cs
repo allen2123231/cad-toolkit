@@ -20,6 +20,11 @@ internal static class AutoCadSystemBundle
 
     public static int Run(string action)
     {
+        if (Regex.IsMatch(action, @"\Averify:[0-9a-fA-F]{64}\z"))
+        {
+            try { return Apply(action[7..], verifyOnly:true); }
+            catch (Exception) { return 5; }
+        }
         bool installing = action.StartsWith("install:", StringComparison.Ordinal);
         if (action != "remove" && (!installing || !Regex.IsMatch(action[8..], @"\A[0-9a-fA-F]{64}\z"))) return 5;
         using var identity = WindowsIdentity.GetCurrent();
@@ -36,7 +41,7 @@ internal static class AutoCadSystemBundle
         catch (Exception) { return 5; }
     }
 
-    static int Apply(string? expected)
+    static int Apply(string? expected, bool verifyOnly=false)
     {
         if (CadRunning()) return 2;
         string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
@@ -60,6 +65,22 @@ internal static class AutoCadSystemBundle
             if (dispatcher is null || !string.Equals(Convert.ToHexString(SHA256.HashData(dispatcher)), expected, StringComparison.OrdinalIgnoreCase))
                 return 4;
         }
+        // An identical protected bundle needs only a new per-user receipt.
+        // This branch is read-only and must return before any deployment work.
+        if (verifyOnly)
+        {
+            if (expected is null || Directory.Exists(pilot) || !Directory.Exists(bundle)) return 4;
+            using var xml = new MemoryStream();
+            Manifest(assembly).Save(xml);
+            if (!File.ReadAllBytes(Path.Combine(bundle,"PackageContents.xml")).SequenceEqual(xml.ToArray())) return 4;
+            foreach (string resource in resources)
+            {
+                using var input = assembly.GetManifestResourceStream(resource)!;
+                using var file = File.OpenRead(Path.Combine(bundle, "Contents", resource[ResourcePrefix.Length..]));
+                if (!SHA256.HashData(input).SequenceEqual(SHA256.HashData(file))) return 4;
+            }
+            return 0;
+        }
         Directory.CreateDirectory(root);
         string suffix = Guid.NewGuid().ToString("N");
         string stage = Path.Combine(root, "McpToolkit.stage-" + suffix);
@@ -79,7 +100,7 @@ internal static class AutoCadSystemBundle
                     using var output = File.Create(Path.Combine(contents, name));
                     input.CopyTo(output);
                 }
-                WriteManifest(stage, assembly);
+                Manifest(assembly).Save(Path.Combine(stage, "PackageContents.xml"));
                 CheckOwned(stage, Product, true);
             }
 
@@ -104,16 +125,7 @@ internal static class AutoCadSystemBundle
         return 0;
     }
 
-    static bool CadRunning()
-    {
-        foreach (string name in new[] { "acad", "acadlt" })
-        {
-            var processes = Process.GetProcessesByName(name);
-            foreach (var process in processes) process.Dispose();
-            if (processes.Length > 0) return true;
-        }
-        return false;
-    }
+    static bool CadRunning() => ExperienceState.Running("autocad");
 
     static void RequireReal(string path)
     {
@@ -164,7 +176,7 @@ internal static class AutoCadSystemBundle
         }
     }
 
-    static void WriteManifest(string stage, Assembly assembly)
+    static XDocument Manifest(Assembly assembly)
     {
         using var release = assembly.GetManifestResourceStream("CadToolkitSetup.release.json")!;
         using var manifest = JsonDocument.Parse(release);
@@ -175,7 +187,7 @@ internal static class AutoCadSystemBundle
         XElement Runtime(string platform, string minimum, string? maximum = null) =>
             new("RuntimeRequirements", new XAttribute("OS", "Win64"), new XAttribute("Platform", platform),
                 new XAttribute("SeriesMin", minimum), maximum is null ? null : new XAttribute("SeriesMax", maximum));
-        new XDocument(new XElement("ApplicationPackage",
+        return new XDocument(new XElement("ApplicationPackage",
             new XAttribute("SchemaVersion", "1.0"), new XAttribute("AppVersion", bundleVersion),
             new XAttribute("Name", "MCP Toolkit"), new XAttribute("Description", "MCP Toolkit automatic bridge"),
             new XAttribute("ProductCode", Product), new XAttribute("UpgradeCode", Product),
@@ -185,8 +197,7 @@ internal static class AutoCadSystemBundle
                     new XAttribute("ModuleName", "./Contents/mcp_dispatch.lsp"), new XAttribute("PerDocument", "True"))),
             new XElement("Components", Runtime("AutoCAD", "R25.1", "R26.0"),
                 new XElement("ComponentEntry", new XAttribute("AppName", "McpToolkitInputLock"),
-                    new XAttribute("ModuleName", "./Contents/" + Native), new XAttribute("LoadOnAutoCADStartup", "True")))))
-            .Save(Path.Combine(stage, "PackageContents.xml"));
+                    new XAttribute("ModuleName", "./Contents/" + Native), new XAttribute("LoadOnAutoCADStartup", "True")))));
     }
 
     static void DeleteStaging(string path)

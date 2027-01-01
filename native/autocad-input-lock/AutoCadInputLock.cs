@@ -21,8 +21,8 @@ public sealed class AutoCadInputLock
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(nint hwnd);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
 
-    [LispFunction("mcp-toolkit-activate-existing-drawing")]
-    public static object ActivateExistingDrawing(ResultBuffer arguments)
+    [LispFunction("mcp-toolkit-schedule-drawing-activation")]
+    public static object ScheduleDrawingActivation(ResultBuffer arguments)
     {
         if (!ReadArguments(arguments, out string directory, out string id)) return 0;
         try
@@ -33,41 +33,44 @@ public sealed class AutoCadInputLock
                 || request.GetProperty("params").GetProperty("path").GetString() is not string path
                 || !Path.IsPathFullyQualified(path)) return 0;
 
-            foreach (Document target in documents)
+            string expected = Path.GetFullPath(path);
+            Application.Idle += Activate;
+            return 1;
+
+            void Activate(object? sender, EventArgs args)
             {
-                if (target == original || !Path.IsPathFullyQualified(target.Name)
-                    || !string.Equals(Path.GetFullPath(target.Name), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                // Leaving the originating LISP command lets AutoCAD activate
-                // the target from application context, even in a second process.
-                Application.Idle += Activate;
-                return 1;
-
-                void Activate(object? sender, EventArgs args)
+                try
                 {
-                    Application.Idle -= Activate;
-                    try
+                    if (LiveOpenRequest(directory, id) is null || documents.MdiActiveDocument != original)
                     {
-                        if (documents.MdiActiveDocument != original
-                            || !string.IsNullOrEmpty(original.CommandInProgress)
-                            || !IsWindowEnabled(Application.MainWindow.Handle)
-                            || LiveOpenRequest(directory, id) is null) return;
-
-                        foreach (Document open in documents)
-                        {
-                            if (open != target) continue;
-                            if (string.IsNullOrEmpty(open.CommandInProgress))
-                                documents.MdiActiveDocument = open;
-                            break;
-                        }
+                        Application.Idle -= Activate;
+                        return;
                     }
-                    catch (System.Exception) { } // Python must still verify the actual active path.
+                    if (!documents.IsApplicationContext || !string.IsNullOrEmpty(original.CommandInProgress)
+                        || !IsWindowEnabled(Application.MainWindow.Handle)) return;
+
+                    // The Lisp open can return focus to its originating tab.
+                    // Wait until the native open has identified the requested file.
+                    var receipt = Path.Combine(directory, $"toolkit-opened-{id}.json");
+                    if (!File.Exists(receipt)) return;
+                    using var evidence = JsonDocument.Parse(File.ReadAllText(receipt));
+                    var proof = evidence.RootElement;
+                    if (proof.GetProperty("request_id").GetString() != id) return;
+                    foreach (Document open in documents)
+                    {
+                        if (!Path.IsPathFullyQualified(open.Name)
+                            || !string.Equals(Path.GetFullPath(open.Name), expected, StringComparison.OrdinalIgnoreCase)
+                            || !string.IsNullOrEmpty(open.CommandInProgress)) continue;
+                        Application.Idle -= Activate;
+                        documents.MdiActiveDocument = open;
+                        return;
+                    }
                 }
+                catch (IOException) { } // A concurrent acknowledgement can be temporarily unavailable.
+                catch (System.Exception) { Application.Idle -= Activate; }
             }
         }
-        catch (System.Exception) { }
-        return 0;
+        catch (System.Exception) { return 0; }
     }
 
     static JsonElement? LiveOpenRequest(string directory, string id)
@@ -90,7 +93,8 @@ public sealed class AutoCadInputLock
         {
             if (Application.DocumentManager.MdiActiveDocument is Document document
                 && ReadPending(directory, id) is JsonElement request
-                && request.GetProperty("command").GetString() is "create-arc" or "entity-erase")
+                && request.GetProperty("command").GetString() is "create-arc" or "entity-erase"
+                    or "create-line" or "create-circle" or "create-rectangle")
                 return Acquire(document, directory, id) ? 1 : 0;
         }
         catch (System.Exception) { }

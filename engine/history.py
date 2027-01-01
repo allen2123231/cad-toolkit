@@ -11,17 +11,26 @@ def connect(root):
     path = Path(root) / "history.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=3)
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, component TEXT, tool TEXT, started REAL, finished REAL, outcome TEXT, duration_ms INTEGER)")
-    columns = {r[1] for r in db.execute("PRAGMA table_info(commands)")}
-    for name in ("binding_id", "window_id", "window_name", "connection_name"):
-        if name not in columns:
-            try:
-                db.execute("ALTER TABLE commands ADD COLUMN " + name + " TEXT")
-            except sqlite3.OperationalError:
-                if name not in {r[1] for r in db.execute("PRAGMA table_info(commands)")}:
-                    raise
     try:
+        # Concurrent first connections can race the initial WAL transition.
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.02)
+        db.execute("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, component TEXT, tool TEXT, started REAL, finished REAL, outcome TEXT, duration_ms INTEGER)")
+        columns = {r[1] for r in db.execute("PRAGMA table_info(commands)")}
+        for name in ("binding_id", "window_id", "window_name", "connection_name"):
+            if name not in columns:
+                try:
+                    db.execute("ALTER TABLE commands ADD COLUMN " + name + " TEXT")
+                except sqlite3.OperationalError:
+                    if name not in {r[1] for r in db.execute("PRAGMA table_info(commands)")}:
+                        raise
         with db:
             yield db
     finally:

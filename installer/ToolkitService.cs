@@ -182,19 +182,19 @@ public sealed class ToolkitService
         catch (UnauthorizedAccessException) { }
     }
 
-    public async Task<List<JsonElement>> Engine(string action, string[] components, bool active = false, string? rhinoExe = null)
+    public async Task<List<JsonElement>> Engine(string action, string[] components, bool active = false, string? rhinoExe = null, string[]? clients = null)
     {
         string selected = string.Join(",", components);
         var events = new List<JsonElement>();
         if (selected.Length == 0) throw new InvalidOperationException("請至少選擇一套 CAD。");
-        string payload = action is "uninstall" or "remove_component"?InstalledPayload():await Payload();
+        string payload = action is "uninstall" or "remove_component" or "configure_plugin"?InstalledPayload():await Payload();
         var start = new ProcessStartInfo(Path.Combine(payload, "runtime", "python.exe")) {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
         if(ExperienceState.Codex() is string codex)start.Environment["MCP_TOOLKIT_CODEX"]=codex;
         start.Environment["MCP_TOOLKIT_SETUP_EXE"]=Environment.ProcessPath!;
         string engine=Path.Combine(payload,"engine","manager.py");
-        if(action is "uninstall" or "remove_component"){
+        if(action is "uninstall" or "remove_component" or "configure_plugin"){
             string folder=Path.Combine(root,"desktop",Version,"uninstall-engine");Directory.CreateDirectory(folder);
             var assembly=Assembly.GetExecutingAssembly();
             foreach(string name in assembly.GetManifestResourceNames().Where(n=>n.StartsWith("CadToolkitSetup.engine."))){using var input=assembly.GetManifestResourceStream(name)!;using var output=File.Create(Path.Combine(folder,name[23..]));input.CopyTo(output);}
@@ -208,12 +208,16 @@ public sealed class ToolkitService
             start.ArgumentList.Add("--setup"); start.ArgumentList.Add(Environment.ProcessPath!);
             if(action == "install")start.ArgumentList.Add("--defer-plugin");
         }
+        if (clients != null) {
+            start.ArgumentList.Add("--clients");
+            start.ArgumentList.Add(string.Join(",", clients));
+        }
         if (active) start.ArgumentList.Add("--active");
         if (!string.IsNullOrEmpty(rhinoExe)) { start.ArgumentList.Add("--rhino-exe"); start.ArgumentList.Add(rhinoExe); }
         start.ArgumentList.Add("--cancel-file"); start.ArgumentList.Add(CancelFile);
         if (File.Exists(CancelFile)) File.Delete(CancelFile);
         Token.ThrowIfCancellationRequested();
-        Progress(null);Report(action=="update"?"正在備份設定並更新 MCP 元件…":"正在準備 MCP 元件…");
+        Progress(null);Report(action=="configure_plugin"?"正在套用 AI 平台設定…":action=="update"?"正在備份設定並更新 MCP 元件…":"正在準備 MCP 元件…");
         Log("開始：" + action);
         using var process = Process.Start(start)!;
         var stderr = process.StandardError.ReadToEndAsync();

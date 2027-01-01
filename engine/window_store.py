@@ -5,13 +5,30 @@ not an assertion that an MCP transport represents a Codex chat.
 """
 from contextlib import contextmanager
 import json
-import os
 from pathlib import Path
 import sqlite3
 import time
+from time import monotonic
 import uuid
 
 NAMES = {"rhino": "Rhino", "autocad": "AutoCAD", "inventor": "Inventor"}
+
+
+class CadBusy(ValueError):
+    def __init__(self, message="視窗仍在執行指令，請稍後再試。"):
+        super().__init__("CAD_BUSY: " + message)
+
+
+def active_mail(directory):
+    """An interruption protects only its own mail, never a newer request."""
+    from autocad_channel import read
+    recovery = read(directory / "toolkit-recovery.json")
+    key = (recovery or {}).get("request_id")
+    pending = read(directory / "pcad-pending.json")
+    if pending is not None and (not recovery or pending.get("request_id") != key):
+        return True
+    return any(not key or p.name != f"autocad_mcp_cmd_{key}.json"
+               for p in directory.glob("autocad_mcp_cmd_*.json"))
 
 
 class Store:
@@ -36,12 +53,30 @@ class Store:
             if 'kind' not in {r['name'] for r in db.execute('PRAGMA table_info(requests)')}:
                 db.execute("ALTER TABLE requests ADD COLUMN kind TEXT NOT NULL DEFAULT 'rhino'")
 
+            if 'owner_lock' not in {r['name'] for r in db.execute('PRAGMA table_info(requests)')}:
+                db.execute("ALTER TABLE requests ADD COLUMN owner_lock TEXT")
+
+            fields = {r["name"] for r in db.execute("PRAGMA table_info(bindings)")}
+            if "target_mode" not in fields:
+                db.execute("ALTER TABLE bindings ADD COLUMN target_mode TEXT NOT NULL DEFAULT 'manual'")
+            if "superseded_by" not in fields:
+                db.execute("ALTER TABLE bindings ADD COLUMN superseded_by TEXT")
+            db.execute("UPDATE bindings SET pending=NULL WHERE pending IS NOT NULL")
+
     @contextmanager
     def db(self):
         db = sqlite3.connect(self.root / "windows.sqlite3", timeout=10)
         db.row_factory = sqlite3.Row
         try:
-            db.execute("PRAGMA journal_mode=WAL")
+            deadline = monotonic() + 3
+            while True:
+                try:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or monotonic() >= deadline:
+                        raise
+                    time.sleep(.02)
             with db:
                 yield db
         finally:
@@ -76,7 +111,7 @@ class Store:
                     used[item["kind"]].add(name.casefold())
                     assigned[item["kind"]].add(name.casefold())
                     db.execute("INSERT INTO windows VALUES (?,?,?,?,1,?)", (uuid.uuid4().hex, identity, item["kind"], name, json.dumps(item)))
-            db.execute("UPDATE bindings SET active=0 WHERE window_id IN (SELECT id FROM windows WHERE live=0)")
+            db.execute("UPDATE bindings SET active=0,superseded_by=NULL WHERE window_id IN (SELECT id FROM windows WHERE live=0)")
             db.execute("UPDATE requests SET state='expired' WHERE state='pending' AND created<?", (time.time()-300,))
         return self.windows()
 
@@ -106,14 +141,14 @@ class Store:
             except sqlite3.IntegrityError:
                 raise ValueError("同套軟體已有這個視窗名稱，請換一個名稱。") from None
 
-    def request(self, label=None, kind="rhino"):
+    def request(self, label=None, kind="rhino", owner_lock=None):
         if kind not in ("rhino", "autocad"): raise ValueError("不支援這種視窗綁定。")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             number = db.execute("SELECT count(*) FROM requests").fetchone()[0]+1
             request_id = uuid.uuid4().hex
             label = (str(label).strip()[:48] if label else "") or f"連線 {number:02}"
-            db.execute("INSERT INTO requests(id,label,state,created,binding_id,kind) VALUES (?,?,'pending',?,NULL,?)", (request_id, label, time.time(), kind))
+            db.execute("INSERT INTO requests(id,label,state,created,binding_id,kind,owner_lock) VALUES (?,?,'pending',?,NULL,?,?)", (request_id, label, time.time(), kind, owner_lock))
         return {"request_id": request_id, "label": label, "code": request_id[:6].upper(), "state": "pending", "kind": kind, "message": f"請在 MCP Toolkit 選擇 {NAMES[kind]} 視窗，再用 get_window_binding 查詢本要求。"}
 
     def request_status(self, request_id):
@@ -122,87 +157,166 @@ class Store:
             row = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             if not row:
                 raise ValueError("找不到這個選窗要求。")
-            result = dict(row)
+            result = dict(row, request_id=request_id)
+            result.pop("owner_lock", None)
         if result["binding_id"]:
             try:
-                b = self.binding(result["binding_id"])
+                b = self.binding(result["binding_id"], include_superseded=True)
                 result.update(window_name=b["window"]["display_name"], window_id=b["window_id"])
             except ValueError:
                 result["state"] = "disconnected"
                 result.pop("binding_id", None)
         return result
 
-    def bind(self, request_id, window_id, replace_binding_id=None):
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            req = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
-            if not req or req["state"] != "pending" or time.time()-req["created"] > 300:
-                raise ValueError("這個選窗要求已取消或逾時，請由原對話重新要求連線。")
-            win = db.execute("SELECT * FROM windows WHERE id=? AND live=1 AND kind=?", (window_id, req["kind"])).fetchone()
-            if not win:
-                raise ValueError("視窗已關閉或產品與連線要求不符。")
-            data = json.loads(win["data"])
-            if db.execute("SELECT id FROM bindings WHERE window_id=? AND busy=-1", (window_id,)).fetchone():
-                raise ValueError("先前指令結果未確認。請先檢查並儲存 Rhino 文件，再重新開啟 Rhino；此視窗暫不接受新連線。")
-            if req["kind"]=="rhino" and data.get("guard_protocol")!=1:
-                raise ValueError("請更新 Rhino MCP 外掛並重新開啟 Rhino，才能使用視窗綁定。")
-            if req["kind"]=="autocad" and (data.get("guard_protocol") not in (3,4) or not data.get("document_epoch") or data.get("document_busy")):
-                raise ValueError("請先開啟圖面並等待 AutoCAD 橋接就緒、指令結束。")
-            binding_id = uuid.uuid4().hex
-            if replace_binding_id:
-                if not db.execute("SELECT id FROM bindings WHERE id=? AND window_id=? AND active=1", (replace_binding_id, window_id)).fetchone():
-                    raise ValueError("原連線已改變，請重新檢查後轉交。")
-                db.execute("UPDATE bindings SET active=0 WHERE id=?", (replace_binding_id,))
-            try:
-                db.execute("INSERT INTO bindings VALUES (?,?,?,?,1,?,?,NULL,0)", (binding_id, window_id, request_id, req["label"], data.get("document_serial", 0), data.get("document_epoch", 0)))
-            except sqlite3.IntegrityError:
-                raise ValueError("這個視窗已由其他連線使用，請選擇其他視窗或明確轉交。") from None
-            db.execute("UPDATE requests SET state='bound',binding_id=? WHERE id=?", (binding_id, request_id))
-        return self.binding(binding_id)
+    @staticmethod
+    def eligible(w):
+        if not w.get("visible", True) or w.get("quarantined"):
+            return False
+        if w["kind"] == "rhino":
+            return w.get("guard_protocol") == 1 and bool(w.get("instance_id") and w.get("port"))
+        return w.get("guard_protocol") in (3, 4) and bool(w.get("document_epoch"))
 
-    def binding(self, binding_id):
+    def candidates(self, kind, name=None):
+        matches = [w for w in self.windows() if w["kind"] == kind and w.get("visible", True)
+                   and (name is None or w["display_name"] == name)]
+        if name is not None:
+            return matches
+        # Keep a lone starting frame for an actionable bridge diagnostic.
+        return [w for w in matches if self.eligible(w)] or matches
+
+    def bind(self, request_id, window_id, replace_binding_id=None):
+        return self.claim_window(window_id, request_id=request_id, replace_binding_id=replace_binding_id)
+
+    def claim_window(self, window_id, *, kind=None, name=None, label=None, owner_lock=None,
+                     request_id=None, replace_binding_id=None, reclaim=None, locked=False,
+                     preflight=None):
+        """Serialize ownership changes with dispatch. Reuse superseded handles only on their original frame."""
+        from contextlib import nullcontext
+        from rhino_instances import process_start
+        import window_scan
+        try:
+            with nullcontext() if locked else window_lock(self.root, window_id, timeout=.5):
+                if preflight:
+                    preflight()
+                with self.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    win = db.execute("SELECT * FROM windows WHERE id=? AND live=1", (window_id,)).fetchone()
+                    if not win or not self.window(win).get("visible", True) or not window_scan.valid(self.window(win)):
+                        raise ValueError("BINDING_DISCONNECTED: 視窗已關閉。")
+                    data = self.window(win)
+                    if request_id:
+                        req = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
+                        if not req or req["state"] != "pending" or time.time()-req["created"] > 300:
+                            raise ValueError("這個選窗要求已取消或逾時，請重新要求連線。")
+                        kind, label = req["kind"], req["label"]
+                    if kind not in ("rhino", "autocad") or kind != win["kind"]:
+                        raise ValueError("視窗與連線要求的產品不符。")
+                    if name is not None and name != win["name"]:
+                        raise ValueError("視窗名稱已改變，請重新選取。")
+                    if not (request_id or reclaim or name is not None):
+                        candidates = [self.window(row) for row in db.execute(
+                            "SELECT * FROM windows WHERE live=1 AND kind=? AND NOT EXISTS "
+                            "(SELECT 1 FROM bindings WHERE window_id=windows.id AND busy=-1)", (kind,))]
+                        if any(w["window_id"] != window_id and self.eligible(w) for w in candidates):
+                            raise ValueError("請用 request_window_binding(window_name=...) 指定視窗。")
+                    if db.execute("SELECT 1 FROM bindings WHERE window_id=? AND busy=-1", (window_id,)).fetchone():
+                        raise CadBusy("先前指令結果未確認。請檢查並儲存文件，再重新開啟 Rhino。")
+                    owner = db.execute("SELECT id,busy FROM bindings WHERE window_id=? AND active=1", (window_id,)).fetchone()
+                    if replace_binding_id and (not owner or owner["id"] != replace_binding_id):
+                        raise ValueError("原連線已改變，請重新檢查後轉交。")
+                    if kind == "rhino":
+                        if data.get("guard_protocol") != 1 or not data.get("instance_id") or not data.get("port"):
+                            raise ValueError("請更新 Rhino MCP 外掛並重新開啟 Rhino。")
+                        if owner and owner["busy"] and process_start(owner["busy"]) is not None:
+                            raise CadBusy()
+                    else:
+                        if data.get("guard_protocol") not in (3, 4) or not data.get("document_epoch"):
+                            raise ValueError("請先開啟圖面並等待 AutoCAD 橋接就緒。")
+                        base = self.root / "ipc"
+                        if ((data.get("document_busy") and not preflight) or (owner and owner["busy"])
+                                or active_mail(base) or active_mail(base / f'window-{data["hwnd"]}')):
+                            raise CadBusy()
+                    key = reclaim or uuid.uuid4().hex
+                    if owner and owner["id"] != key:
+                        db.execute("UPDATE bindings SET active=0,busy=0,superseded_by=? WHERE id=?", (key, owner["id"]))
+                    if reclaim:
+                        if not db.execute("UPDATE bindings SET active=1,busy=0,superseded_by=NULL "
+                                          "WHERE id=? AND window_id=? AND (active=1 OR "
+                                          "(superseded_by IS NOT NULL AND target_mode IN ('auto','named')))",
+                                          (key, window_id)).rowcount:
+                            raise ValueError("BINDING_DISCONNECTED: 連線已解除。")
+                    else:
+                        mode = "manual" if request_id else "named" if name is not None else "auto"
+                        if not request_id:
+                            request_id = uuid.uuid4().hex
+                            label = (str(label or "").strip() or win["name"])[:48]
+                            db.execute("INSERT INTO requests(id,label,created,kind,owner_lock) VALUES (?,?,?,?,?)",
+                                       (request_id, label, time.time(), kind, owner_lock))
+                        db.execute("INSERT INTO bindings(id,window_id,request_id,label,active,document_serial,"
+                                   "document_epoch,target_mode) VALUES (?,?,?,?,1,?,?,?)",
+                                   (key, window_id, request_id, label, data.get("document_serial", 0),
+                                    data.get("document_epoch", 0), mode))
+                        db.execute("UPDATE requests SET state='bound',binding_id=? WHERE id=?", (key, request_id))
+                    row = db.execute("SELECT * FROM bindings WHERE id=?", (key,)).fetchone()
+                    return {**dict(row), "window": data}
+        except TimeoutError as exc:
+            raise CadBusy() from exc
+
+    def binding(self, binding_id, *, include_superseded=False):
         with self.db() as db:
-            b = db.execute("SELECT * FROM bindings WHERE id=? AND active=1", (binding_id,)).fetchone()
+            b = db.execute("SELECT * FROM bindings WHERE id=?", (binding_id,)).fetchone()
             w = db.execute("SELECT * FROM windows WHERE id=? AND live=1", (b["window_id"],)).fetchone() if b else None
-        if not b or not w:
-            raise ValueError("連線已解除或視窗已關閉，請重新要求選窗；此次工具未執行。")
+        if not w or not (b["active"] or (include_superseded and b["superseded_by"]
+                                        and b["target_mode"] in ("auto", "named"))):
+            raise ValueError("BINDING_DISCONNECTED: 連線已解除或視窗已關閉，請重新選窗。")
         return {**dict(b), "window": self.window(w)}
+
+    def owner_lock(self, binding_id):
+        with self.db() as db:
+            row = db.execute("SELECT r.owner_lock FROM requests r JOIN bindings b ON b.request_id=r.id "
+                             "WHERE b.id=? AND b.active=1 AND r.kind='autocad'", (binding_id,)).fetchone()
+            return row[0] if row else None
 
     def cancel(self, request_id):
         with self.db() as db:
             db.execute("UPDATE requests SET state='cancelled' WHERE id=? AND state='pending'", (request_id,))
 
+    def yield_autocad(self, binding_id):
+        """Drop ownership while retaining only an exact-frame route for the next call."""
+        try:
+            bound = self.binding(binding_id)
+            if bound["window"]["kind"] != "autocad" or bound["target_mode"] not in ("auto", "named"):
+                return False
+            with window_lock(self.root, bound["window_id"], timeout=.2):
+                base = self.root / "ipc"
+                if active_mail(base) or active_mail(base / f'window-{bound["window"]["hwnd"]}'):
+                    return False
+                with self.db() as db:
+                    # Like an idle transfer, this can only be reclaimed under the window lock.
+                    return bool(db.execute("UPDATE bindings SET active=0,superseded_by='idle' "
+                                           "WHERE id=? AND active=1 AND busy=0", (binding_id,)).rowcount)
+        except (TimeoutError, ValueError, OSError, sqlite3.Error):
+            return False
+
     def release(self, binding_id):
         with self.db() as db:
-            db.execute("UPDATE bindings SET active=0,busy=CASE WHEN busy=-1 THEN -1 ELSE 0 END WHERE id=?", (binding_id,))
+            db.execute("UPDATE bindings SET active=0,superseded_by=NULL,busy=CASE WHEN busy=-1 THEN -1 ELSE 0 END WHERE id=?", (binding_id,))
 
     def observe(self, binding_id, context):
+        serial, epoch = context.get("document_serial"), context.get("document_epoch")
+        if serial is None or epoch is None:
+            return
+        clock = "document_serial" if context.get("kind") == "autocad" else "document_epoch"
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            b = db.execute("SELECT * FROM bindings WHERE id=? AND active=1", (binding_id,)).fetchone()
-            if not b or context.get("document_epoch") is None: return
-            pending = json.loads(b["pending"]) if b["pending"] else {}
-            if context.get("kind")!="autocad" and context["document_epoch"] < max(b["document_epoch"], pending.get("document_epoch", 0)): return
-            if (b["document_serial"], b["document_epoch"]) != (context["document_serial"], context["document_epoch"]):
-                db.execute("UPDATE bindings SET pending=? WHERE id=?", (json.dumps(context), binding_id))
-
-    def confirm(self, binding_id, serial, epoch):
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            b = db.execute("SELECT pending FROM bindings WHERE id=? AND active=1", (binding_id,)).fetchone()
-            if not b or not b[0]:
-                raise ValueError("沒有等待確認的文件。")
-            pending = json.loads(b[0])
-            if (pending["document_serial"], pending["document_epoch"]) != (serial, epoch):
-                raise ValueError("文件再次切換，請重新確認。")
-            db.execute("UPDATE bindings SET document_serial=?,document_epoch=?,pending=NULL WHERE id=?", (serial, epoch, binding_id))
+            db.execute("UPDATE bindings SET document_serial=?,document_epoch=? "
+                       f"WHERE id=? AND active=1 AND COALESCE({clock},0)<=?",
+                       (serial, epoch, binding_id, context[clock]))
 
     def panel(self):
         with self.db() as db:
             db.execute("UPDATE requests SET state='expired' WHERE state='pending' AND created<?", (time.time()-300,))
             requests = [dict(r) | {"code": r["id"][:6].upper()} for r in db.execute("SELECT * FROM requests WHERE state='pending' ORDER BY created")]
-            confirmations = [dict(r) | {"context": json.loads(r["pending"])} for r in db.execute("SELECT b.*,w.name AS window_name FROM bindings b JOIN windows w ON w.id=b.window_id WHERE b.active=1 AND w.live=1 AND b.pending IS NOT NULL")]
-        return {"requests": requests, "confirmations": confirmations, "windows": self.windows()}
+        return {"requests": requests, "confirmations": [], "windows": self.windows()}
 
 
 @contextmanager
@@ -214,7 +328,9 @@ def window_lock(root, window_id, timeout=30):
     folder = Path(root) / "window-locks"
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / (window_id+".lock")).open("a+b") as f:
-        f.seek(0); f.write(b"0"); f.flush(); f.seek(0)
+        if not f.tell():
+            f.write(b"0"); f.flush()
+        f.seek(0)
         deadline = time.monotonic()+timeout
         while True:
             try:

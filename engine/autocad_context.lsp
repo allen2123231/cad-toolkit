@@ -1,6 +1,10 @@
 ;;; Passive status from inside AutoCAD / LT. No external COM automation.
 ;;; Loaded per drawing by the owned Toolkit application bundle.
 (vl-load-com)
+;; Status stays discoverable at the root. All command traffic is frame-local.
+(setq *mcp-toolkit-status-dir* *mcp-ipc-dir*)
+(setq *mcp-ipc-dir* (strcat *mcp-toolkit-status-dir* "window-"
+  (vl-princ-to-string (vla-get-HWND (vlax-get-acad-object))) "/"))
 (if (not (vl-bb-ref 'mcp-toolkit-switch-serial)) (vl-bb-set 'mcp-toolkit-switch-serial 0))
 (if (not *mcp-toolkit-document-id*)
   (setq *mcp-toolkit-document-id* (strcat (rtos (getvar "DATE") 2 10) "-" (itoa (getvar "MILLISECS")))))
@@ -11,9 +15,9 @@
     (progn
       (setq doc (vla-get-ActiveDocument app)
             hwnd (vl-princ-to-string (vla-get-HWND app))
-            file (strcat *mcp-ipc-dir* "toolkit-context-" hwnd ".json")
+            file (strcat *mcp-toolkit-status-dir* "toolkit-context-" hwnd ".json")
             tmp (strcat file ".tmp"))
-      (setq payload (strcat "{\"schema\":1,\"guard_protocol\":4,\"lt_file_operations\":1,\"verified_drawing_open\":1,\"hwnd\":" hwnd
+      (setq payload (strcat "{\"schema\":1,\"guard_protocol\":4,\"window_execute_lisp\":1,\"window_ipc\":1,\"lt_file_operations\":1,\"verified_drawing_open\":1,\"hwnd\":" hwnd
         ",\"phase\":\"" *mcp-toolkit-phase* "\""
         ",\"product\":\"" (mcp-escape-string (getvar "PROGRAM")) "\""
         ",\"version\":\"" (mcp-escape-string (getvar "ACADVER")) "\""

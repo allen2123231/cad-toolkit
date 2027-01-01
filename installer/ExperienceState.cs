@@ -16,6 +16,8 @@ public sealed class ExperienceState
     public bool ReadonlyAcknowledged { get; set; }
     public string LastOperation { get; set; } = "";
     public bool Interrupted { get; set; }
+    public bool AutoDismissLowRiskDialogs { get; set; } = true;
+    public string DefaultShxFont { get; set; } = "chineset.shx";
     public static ExperienceState Load(string root) {
         try {
             var path = Path.Combine(root, "ui-state.json");
@@ -87,4 +89,20 @@ public sealed class ExperienceState
     }
     public static string[] ExecutableNames(string id)=>id switch{"autocad"=>["acad.exe","acadlt.exe"],"inventor"=>["Inventor.exe"],_=>["Rhino.exe"]};
     public static string[] ProcessNames(string id)=>ExecutableNames(id).Select(p=>Path.GetFileNameWithoutExtension(p)).ToArray();
+    public static bool Running(string kind){
+        var processes=ProcessNames(kind).SelectMany(Process.GetProcessesByName).ToArray();
+        try{
+            foreach(var process in processes){
+                if(kind!="autocad")return true;
+                // A retained snapshot has neither threads nor handles. Hidden
+                // windows, startup and licensing prompts must still block setup.
+                if(process.Threads.Count>0||process.HandleCount>0)return true;
+                process.Refresh();
+                if(process.Threads.Count>0||process.HandleCount>0)return true;
+            }
+            return false;
+        }catch(InvalidOperationException){return true;}
+        catch(System.ComponentModel.Win32Exception){return true;}
+        finally{foreach(var process in processes)process.Dispose();}
+    }
 }

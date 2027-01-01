@@ -22,24 +22,53 @@ class LTTests(unittest.TestCase):
             self.assertEqual(cad_launch.executable(self.root,'autocad'),exe)
 
     def test_lt_running_process_is_not_missed(self):
-        result=Mock(returncode=0,stdout='"acadlt.exe","1234","Console","1","10 K"\n')
-        with patch('cad_launch.subprocess.run',return_value=result):self.assertEqual(cad_launch.processes('autocad'),[1234])
+        with patch('cad_products._process_snapshot',return_value=[('acadlt.exe',1234,1)]):
+            self.assertEqual(cad_launch.processes('autocad'),[1234])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows setup')
+    def test_closed_cad_snapshots_do_not_block_setup_launch_or_status(self):
+        import manager
+        rows=[('acad.exe',1234,0),('acadlt.exe',2345,0),('ACAD.EXE',3456,1)]
+        with patch('cad_products._process_snapshot',return_value=rows):
+            self.assertEqual(manager.processes('acad.exe'),[{'name':'ACAD.EXE','pid':'3456'}])
+            self.assertEqual(cad_launch.processes('autocad'),[3456])
+            self.assertEqual(runtime.running_processes()['autocad'],[3456])
+            self.assertEqual(manager.processes('acadlt.exe'),[])
+
+    def test_starting_and_new_processes_are_preserved_on_rescan(self):
+        with patch('cad_products._process_snapshot',side_effect=[
+                [('acad.exe',1,0)],[('acad.exe',1,2),('acadlt.exe',2,0)]]):
+            self.assertEqual(cad_launch.processes('autocad'),[1,2])
 
     def test_snapshot_counts_full_and_lt_for_ambiguity(self):
         result=Mock(returncode=0,stdout='"acad.exe","1234","Console","1","10 K"\n"acadlt.exe","5678","Console","1","10 K"\n')
         # Exercise CSV fallback independently of the host's native process table.
         with patch('runtime.os.name','posix'),patch('runtime.subprocess.run',return_value=result):self.assertEqual(runtime.running_processes()['autocad'],[1234,5678])
 
+    @unittest.skipUnless(os.name == "nt", "Windows user environment")
+    def test_autocad_launch_isolates_relay_environment(self):
+        with patch.dict(os.environ, {"CAD_MCP_TEST_SENTINEL": "relay"}):
+            env = {k.upper(): v for k, v in cad_launch._desktop_environment().items()}
+        self.assertNotIn("CAD_MCP_TEST_SENTINEL", env)
+        for name in ("USERPROFILE", "TEMP", "PATH", "SYSTEMROOT"):
+            self.assertTrue(env[name])
+
     def test_explicit_full_launch_does_not_reuse_existing_lt(self):
-        lt = {'kind': 'autocad', 'product': 'AutoCAD LT', 'pid': 1234, 'hwnd': 42}
+        lt = {'kind': 'autocad', 'product': 'AutoCAD LT', 'pid': 1234, 'hwnd': 42, 'processStart': 1.0}
         full_exe = self.root / 'acad.exe'
         with (patch('cad_launch.window_scan.scan', return_value=[lt]),
               patch('cad_launch.processes', side_effect=lambda kind, product: [1234] if product == 'AutoCAD LT' else []),
               patch('cad_launch.executable', return_value=full_exe),
-              patch('cad_launch.subprocess.Popen', return_value=Mock(pid=5678)) as launch):
+              patch("cad_launch._desktop_launch",return_value=5678) as launch):
             self.assertEqual(cad_launch.ensure_started(self.root, 'autocad', 'AutoCAD')['pid'], 5678)
-            self.assertEqual(launch.call_args.args[0][0], str(full_exe))
-            self.assertEqual(cad_launch.application_state(self.root, 'autocad', 'AutoCAD LT')['windows'], [lt])
+            self.assertEqual(launch.call_args.args[0], [str(full_exe)])
+            self.assertEqual(launch.call_args.kwargs["cwd"], str(full_exe.parent))
+            self.assertEqual(launch.call_args.kwargs["previous"], [])
+            self.assertNotIn("stdin", launch.call_args.kwargs)
+            windows = cad_launch.application_state(self.root, 'autocad', 'AutoCAD LT')['windows']
+            self.assertEqual(len(windows), 1)
+            self.assertEqual({k:windows[0][k] for k in lt}, lt)
+            self.assertEqual(windows[0]["window_name"], "AutoCAD 01")
 
     def test_backend_initialization_uses_exact_bound_window_when_both_products_are_open(self):
         from autocad_session import Conversation, find_managed_window
@@ -58,13 +87,15 @@ class LTTests(unittest.TestCase):
             self.assertIsNone(find_managed_window(session))
 
     def test_existing_lt_is_reused_without_launch(self):
-        frame={'kind':'autocad','pid':1234,'hwnd':42,'visible':True}
+        frame={'kind':'autocad','pid':1234,'hwnd':42,'visible':True,'processStart':1.0,'product':'AutoCAD LT'}
         with patch('cad_launch.window_scan.scan',return_value=[frame]),patch('cad_launch.subprocess.run',return_value=Mock(returncode=0,stdout='"acadlt.exe","1234","Console","1","10 K"\n')),patch('window_scan.locate'),patch('cad_launch.subprocess.Popen') as spawn:
             self.assertEqual(cad_launch.ensure_started(self.root,'autocad')['state'],'window_open');spawn.assert_not_called()
 
     def context(self,**changes):
         import time
         frame={'kind':'autocad','pid':1234,'hwnd':42,'processStart':time.time()-60,'visible':True,'product':'AutoCAD LT'}
+        # The recovery snapshot must inspect this fixture, not a live desktop Start tab.
+        self.enterContext(patch("window_scan.scan", return_value=[frame]))
         value={'schema':1,'hwnd':42,'product':'acadlt','version':'26.0','document':{'name':'未命名.dwg','path':'','dirty':False,'busy':False,'units':4}}
         value.update(changes);path=self.root/'ipc/toolkit-context-42.json';path.parent.mkdir(exist_ok=True);path.write_text(json.dumps(value),encoding='utf-8');return frame,path
 
@@ -138,7 +169,8 @@ class LTTests(unittest.TestCase):
         protected = dest.read_text(encoding="utf-8")
         self.assertIn("McpToolkit.AutoCAD.ipc.txt", protected)
         self.assertIn("program_files", protected)
-        self.assertIn("OPERATION_NOT_ALLOWED", protected)
+        self.assertIn("toolkit_lisp_source", protected)
+        self.assertIn("window_execute_lisp", protected)
         self.assertNotIn("SECURELOAD", protected)
         self.assertIn("mcp-toolkit-context-write", protected)
         self.assertTrue(protected.index("mcp-toolkit-ipc-directory") < protected.index("vlr-command-reactor"))

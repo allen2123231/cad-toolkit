@@ -161,10 +161,10 @@ def apply_names(root, windows, clear=False):
 
 def refresh(root, names=False):
     store = Store(root)
-    from autocad_context import read_context, binding_document
+    from autocad_context import read_context, binding_document, on_start_tab
     frames = scan()
     for frame in frames:
-        if frame["kind"] != "autocad":
+        if frame["kind"] != "autocad" or on_start_tab(frame):
             continue
         try:
             context = read_context(root, frame)
@@ -174,10 +174,10 @@ def refresh(root, names=False):
     windows = store.sync(frames)
     for w in windows:
         if w.get("binding") and (w.get("guard_protocol") == 1 or (w["kind"]=="autocad" and w.get("document_epoch"))):
-            store.observe(w["binding"]["id"], {k: w.get(k) for k in ("kind", "document_serial", "document_epoch", "document", "documentPath")})
+            store.observe(w["binding"]["id"], w)
     if names: apply_names(root, windows)
     panel=store.panel()
     if any(r["kind"]=="rhino" for r in panel["requests"]) and not any(w["kind"]=="rhino" for w in panel["windows"]):
-        from cad_launch import application_state
-        panel["application"]=application_state(root,"rhino")
+        from cad_launch import background_state
+        panel["application"]=background_state("rhino")
     return panel

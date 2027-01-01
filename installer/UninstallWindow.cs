@@ -70,7 +70,7 @@ public sealed class UninstallWindow : Window {
         Background=Brushes.White;FontFamily=new FontFamily("Microsoft JhengHei UI");Icon=AppIcon();Resources.Add(typeof(Button),ButtonStyle());
         var body=new StackPanel{Margin=new Thickness(28)};Content=new ScrollViewer{Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
         body.Children.Add(Text("完整解除安裝 MCP Toolkit",24,true));
-        body.Children.Add(Text("將移除這個位置的 Toolkit、已安裝的三套 MCP、自動連線外掛、Codex Plugin、捷徑與自動啟動設定。",13));
+        body.Children.Add(Text("將移除這個位置的 Toolkit、已安裝的三套 MCP、自動連線外掛、Toolkit 管理的 AI 平台設定、捷徑與自動啟動設定。",13));
         body.Children.Add(Text(root,11,color:Muted));
         body.Children.Add(Text("CAD 軟體、工作文件、其他 MCP 與其他外掛會保留。設定與可驗證的 Rhino 外掛會先備份到 AppData\\Local\\McpToolkitBackups。",13));
         body.Children.Add(Text("請先儲存並關閉使用中的 CAD。解除安裝不會強制關閉 CAD 或工作文件。",13,true));
@@ -87,7 +87,7 @@ public sealed class UninstallWindow : Window {
             UninstallCleanup.StopOwned(root);
             if(!unregistered){var service=new ToolkitService(root);service.Report=text=>status.Text=text;var events=await service.Engine("uninstall",ExperienceState.Names.Keys.ToArray());preserved=events.Any(e=>ExperienceState.Text(e,"outcome")=="needs_action");unregistered=true;}
             await Task.Run(()=>{UninstallCleanup.StopOwned(root);UninstallCleanup.DeleteTree(root);});
-            status.Text="解除安裝完成。CAD 軟體與工作文件已保留，請重新啟動 Codex 以卸載舊連線。"+(preserved?" 部分外掛檔案已被修改而保留，請查看備份紀錄。":"");remove.Content="完成";finished=true;
+            status.Text="解除安裝完成。CAD 軟體與工作文件已保留，請重新啟動 AI 平台 以卸載舊連線。"+(preserved?" 部分外掛檔案已被修改而保留，請查看備份紀錄。":"");remove.Content="完成";finished=true;
         }catch(Exception ex){status.Text="尚未完成："+ex.Message;remove.Content="重試解除安裝";}
         finally{busy=false;remove.IsEnabled=true;}
     }

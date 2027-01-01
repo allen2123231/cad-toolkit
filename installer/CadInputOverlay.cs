@@ -13,15 +13,21 @@ namespace CadToolkit;
 sealed class CadInputOverlay : IDisposable
 {
     readonly RuntimeHost host;
-    readonly Action openReview;
     readonly string signalDirectory;
     readonly FileSystemWatcher watcher;
     readonly Dispatcher dispatcher=Dispatcher.CurrentDispatcher;
     readonly DispatcherTimer follow;
-    Window? overlay;
-    nint owner;
-    bool reviewing, disposed;
-    JsonElement inputLock;
+    sealed record Surface(Window Window,Button? Unlock,TextBlock? Caption){
+        public RecoveryTarget? Target;
+    }
+    readonly Dictionary<nint,Surface> surfaces=new();
+    // Acknowledging a banner is independent of permission to write. Keep the
+    // decision across missing polls, minimize/restore and local/global fallback.
+    readonly HashSet<string> dismissed=new();
+    readonly Dictionary<string,long> failureUntil=new();
+    JsonElement[] locks=[];
+    bool disposed;
+    readonly DispatcherTimer settle=new(){Interval=TimeSpan.FromMilliseconds(65)};
     const string LockMarker="toolkit-input-lock.json";
     const int NoActivate=0x08000000, Transparent=0x20;
     [StructLayout(LayoutKind.Sequential)]
@@ -45,30 +51,37 @@ sealed class CadInputOverlay : IDisposable
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(nint h,int attribute,out Rect rect,int size);
     static readonly nint PerMonitorV2=new(-4);
 
-    public CadInputOverlay(RuntimeHost host,Action openReview)
+    public CadInputOverlay(RuntimeHost host)
     {
-        this.host=host;this.openReview=openReview;
+        this.host=host;
         signalDirectory=Path.Combine(host.Root,"ipc");
         Directory.CreateDirectory(signalDirectory);
-        watcher=new FileSystemWatcher(signalDirectory,LockMarker){NotifyFilter=NotifyFilters.FileName|NotifyFilters.LastWrite};
+        watcher=new FileSystemWatcher(signalDirectory,LockMarker){IncludeSubdirectories=true,NotifyFilter=NotifyFilters.FileName|NotifyFilters.LastWrite|NotifyFilters.DirectoryName};
         watcher.Created+=OnSignal;watcher.Changed+=OnSignal;watcher.Deleted+=OnSignal;watcher.Renamed+=OnSignal;
         watcher.EnableRaisingEvents=true;
         follow=new DispatcherTimer(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(45)};
         follow.Tick+=(_,_)=>Render();
-        host.WindowsChanged+=Render;
+        settle.Tick+=(_,_)=>{settle.Stop();ReadInputLock();Render();};
+        host.WindowsChanged+=Render;host.UnlockChanged+=Render;host.UnlockFinished+=Finished;
         ReadInputLock();Render();
     }
 
     void OnSignal(object sender,FileSystemEventArgs e){
-        dispatcher.BeginInvoke(DispatcherPriority.Normal,()=>{if(!disposed){ReadInputLock();Render();}});
+        dispatcher.BeginInvoke(DispatcherPriority.Normal,()=>{if(!disposed){ReadInputLock();Render();settle.Stop();settle.Start();}});
     }
 
-    void ReadInputLock()=>inputLock=ExperienceState.Read(signalDirectory,LockMarker);
+    void ReadInputLock(){
+        try{
+            locks=Directory.EnumerateDirectories(signalDirectory,"window-*").Prepend(signalDirectory)
+                .Select(directory=>ExperienceState.Read(directory,LockMarker))
+                .Where(row=>ExperienceState.Text(row,"mode")=="write"&&Guid.TryParseExact(ExperienceState.Text(row,"request_id"),"N",out _)).ToArray();
+        }catch(IOException){locks=[];}catch(UnauthorizedAccessException){locks=[];}
+    }
 
     static bool Number(JsonElement row,string key,out long value)=>long.TryParse(ExperienceState.Text(row,key),out value);
     static bool Frame(JsonElement row,out nint hwnd){
         hwnd=0;
-        if(!Number(row,"hwnd",out long handle)||!Number(row,"pid",out long expected)||!row.TryGetProperty("processStart",out var at)||!at.TryGetDouble(out double start))
+        if(!Number(row,"hwnd",out long handle)||!Number(row,"pid",out long expected)||!row.TryGetProperty("processStart",out var at)||at.ValueKind!=JsonValueKind.Number||!at.TryGetDouble(out double start))
             return false;
         var target=(nint)handle;
         if(GetWindowThreadProcessId(target,out int pid)==0||pid!=expected)return false;
@@ -79,51 +92,74 @@ sealed class CadInputOverlay : IDisposable
         hwnd=target;return true;
     }
 
-    public bool HasReviewTarget(){
-        var frame=ReviewFrame();return frame!=0&&IsWindowVisible(frame)&&!IsIconic(frame);
+    void Dismiss(string request){
+        failureUntil.Remove(request);
+        if(request.Length>0) dismissed.Add(request);
+        Render();
     }
-
-    nint ReviewFrame(){
-        if(!host.WindowPanel.TryGetProperty("autocad_recovery",out var status)||
-            !status.TryGetProperty("recovery",out var pending)||pending.ValueKind!=JsonValueKind.Object||
-            !status.TryGetProperty("current_frame",out var frame)||frame.ValueKind!=JsonValueKind.Object||!Frame(frame,out nint target))
-            return 0;
-        return target;
+    void Finished(string request,bool success){
+        if(request.Length==0)return;
+        if(success||!surfaces.Values.Any(s=>s.Target?.Request==request))Dismiss(request);
+        else failureUntil[request]=Environment.TickCount64+8000;
     }
-
+    bool ShowReview(nint frame,RecoveryTarget target){
+        string id=target.Request;
+        if(dismissed.Contains(id))return false;
+        bool existing=surfaces.TryGetValue(frame,out var current)&&current.Target?.Request==id;
+        if(host.Unlocking(id)){failureUntil.Remove(id);return existing;}
+        if(!failureUntil.TryGetValue(id,out long until))return true;
+        if(existing&&Environment.TickCount64<until)return true;
+        failureUntil.Remove(id);dismissed.Add(id);return false;
+    }
     void Render(){
-        nint frame=0;
-        if(ExperienceState.Text(inputLock,"mode")=="write"&&Guid.TryParseExact(ExperienceState.Text(inputLock,"request_id"),"N",out _)
-            &&Frame(inputLock,out nint lockedWindow)){
-            foreach(var candidate in host.Windows){
-                if(ExperienceState.Text(candidate,"kind")=="autocad"&&
-                    Frame(candidate,out var verified)&&verified==lockedWindow&&!IsWindowEnabled(verified)){
-                    frame=verified;break;
-                }
-            }
+        if(disposed)return;
+        var wanted=new Dictionary<nint,RecoveryTarget?>();
+        var global=RecoveryTarget.Global(host.WindowPanel);
+        var frames=host.Windows.Where(w=>ExperienceState.Text(w,"kind")=="autocad").ToArray();
+        foreach(var candidate in frames){
+            var pending=RecoveryTarget.ForWindow(candidate,global);
+            if(pending==null&&locks.Length==0)continue;
+            if(!Frame(candidate,out var frame))continue;
+            if(!IsWindowEnabled(frame)&&locks.Any(row=>Frame(row,out var verified)&&verified==frame))wanted[frame]=null;
+            else if(pending!=null&&IsWindowEnabled(frame)&&ShowReview(frame,pending))wanted[frame]=pending;
         }
-        bool review=frame==0;
-        if(review)frame=ReviewFrame();
-        if(frame==0){Hide();follow.Stop();return;}
-        var interval=TimeSpan.FromMilliseconds(review?150:30);
+        if(global!=null&&!frames.Any(global.Matched)&&Frame(global.Frame,out var fallback)&&IsWindowEnabled(fallback)&&ShowReview(fallback,global))
+            wanted.TryAdd(fallback,global);
+        foreach(var key in surfaces.Keys.Where(k=>!wanted.ContainsKey(k)).ToArray())Hide(key);
+        if(wanted.Count==0&&locks.Length==0&&
+            (global==null||dismissed.Contains(global.Request))&&
+            !frames.Any(w=>RecoveryTarget.Local(w) is { } local&&!dismissed.Contains(local.Request))){
+            follow.Stop();return;
+        }
+        var interval=TimeSpan.FromMilliseconds(wanted.ContainsValue(null)?30:150);
         if(follow.Interval!=interval)follow.Interval=interval;
         if(!follow.IsEnabled)follow.Start();
-        if(!IsWindowVisible(frame)||IsIconic(frame)){Hide();return;}
-        if(review&&!IsWindowEnabled(frame)){Hide();return;}
-        if(overlay==null||owner!=frame||reviewing!=review){
-            Hide();owner=frame;reviewing=review;overlay=Create(review);
-            // An owner from another process can attach its input queue and make
-            // the overlay wait on the CAD thread that is busy doing the write.
-            var helper=new WindowInteropHelper(overlay);
-            var overlayHandle=helper.EnsureHandle();
-            SetWindowLong(overlayHandle,-20,GetWindowLong(overlayHandle,-20)|NoActivate|(review?0:Transparent));
-            if(!Position(overlayHandle,frame,review,false)){Hide();return;}
-            overlay.Show();
+        foreach(var (frame,target) in wanted){
+            if(!IsWindowVisible(frame)||IsIconic(frame)){Hide(frame);continue;}
+            bool review=target!=null;
+            if(!surfaces.TryGetValue(frame,out var surface)||(surface.Unlock!=null)!=review){
+                Hide(frame);surfaces[frame]=surface=Create(review);
+                // Avoid linking input queues with a blocked CAD thread.
+                var handle=new WindowInteropHelper(surface.Window).EnsureHandle();
+                SetWindowLong(handle,-20,GetWindowLong(handle,-20)|NoActivate|(review?0:Transparent));
+                if(!Position(handle,frame,review,false)){Hide(frame);continue;}
+                surface.Window.Show();
+            }
+            surface.Target=target;
+            if(target!=null){
+                bool running=host.Unlocking(target.Request);
+                surface.Unlock!.IsEnabled=!running&&target.Blocked=="";
+                string message=host.UnlockError(target.Request);
+                surface.Unlock.Content=running?"解除中…":message!=""?"重試":"一鍵解除暫停";
+                string caption=running?"正在檢查，舊指令不重送":message!=""?"仍暫停，可在 Toolkit 重試":
+                    target.Blocked!=""?"等待 CAD 完成指令":"寫入已暫停";
+                if(message=="")message=target.Blocked;
+                surface.Caption!.Text=caption;
+                surface.Caption.ToolTip=message==""?target.Summary:message;
+            }
+            var shown=new WindowInteropHelper(surface.Window).Handle;
+            if(!Position(shown,frame,review,!IsWindowVisible(shown)))Hide(frame);
         }
-        var shownHandle=new WindowInteropHelper(overlay).Handle;
-        // A tray process started with SW_HIDE can suppress its first window's
-        // normal WPF show. Expose the overlay explicitly without activation.
-        if(!Position(shownHandle,frame,review,!IsWindowVisible(shownHandle)))Hide();
     }
 
     static bool Position(nint window,nint frame,bool review,bool show){
@@ -151,24 +187,31 @@ sealed class CadInputOverlay : IDisposable
             nint above=GetWindow(frame,3);
             uint flags=0x210u|(show?0x40u:0)|(above==window?0x4u:0);
             if(review){
-                int panel=Math.Min(width,(int)(290*scale));
+                int panel=Math.Min(width,(int)(340*scale));
                 return SetWindowPos(window,above,bounds.Left+(width-panel)/2,bounds.Top+(int)(38*scale),panel,(int)(44*scale),flags);
             }
             return SetWindowPos(window,above,bounds.Left,bounds.Top,width,height,flags);
         }finally{if(previous!=0)SetThreadDpiAwarenessContext(previous);}
     }
 
-    Window Create(bool review){
+    Surface Create(bool review){
         var window=new Window{AllowsTransparency=true,Background=Brushes.Transparent,WindowStyle=WindowStyle.None,
             ResizeMode=ResizeMode.NoResize,ShowActivated=false,ShowInTaskbar=false,Title=review?"結果待核對":"AI 修改中",
             FontFamily=new FontFamily("Microsoft JhengHei UI")};
         var content=new Grid();
+        Button? button=null,close=null;TextBlock? caption=null;
         if(review){
             var row=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
-            row.Children.Add(new TextBlock{Text="結果待核對",Foreground=ToolkitVisuals.Color("#76460C"),FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,14,0)});
-            var button=new Button{Content="開啟核對",Padding=new Thickness(9,4,9,4),VerticalAlignment=VerticalAlignment.Center};
-            button.Click+=(_,_)=>openReview();
+            caption=new TextBlock{Text="寫入已暫停",Foreground=ToolkitVisuals.Color("#76460C"),FontWeight=FontWeights.SemiBold,MaxWidth=155,TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,12,0)};
+            row.Children.Add(caption);
+            button=new Button{Content="一鍵解除暫停",Padding=new Thickness(9,4,9,4),VerticalAlignment=VerticalAlignment.Center};
+            System.Windows.Automation.AutomationProperties.SetAutomationId(button,"overlay-unlock-recovery");
             row.Children.Add(button);
+            close=new Button{Content="×",FontSize=16,Width=26,Height=26,Margin=new Thickness(6,0,0,0),
+                Background=Brushes.Transparent,BorderThickness=new Thickness(0),ToolTip="收起這筆提示，保留寫入暫停。可在 MCP Toolkit 重試。"};
+            System.Windows.Automation.AutomationProperties.SetAutomationId(close,"overlay-dismiss-recovery");
+            System.Windows.Automation.AutomationProperties.SetName(close,"收起這筆提示");
+            row.Children.Add(close);
             content.Children.Add(new Border{Background=ToolkitVisuals.Color("#FFF3D5"),BorderBrush=ToolkitVisuals.Color("#E4A24A"),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(8),Child=row});
         }else{
             content.IsHitTestVisible=false;
@@ -182,9 +225,17 @@ sealed class CadInputOverlay : IDisposable
             content.Children.Add(new Border{HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Top,
                 Margin=new Thickness(0,38,0,0),Background=ToolkitVisuals.Color("#AD1831"),Padding=new Thickness(12,5,12,5),CornerRadius=new CornerRadius(14),Child=row});
         }
-        window.Content=content;return window;
+        window.Content=content;
+        var surface=new Surface(window,button,caption);
+        if(close!=null)close.Click+=(_,_)=>{if(surface.Target is { } current)Dismiss(current.Request);};
+        if(button!=null)button.Click+=async(_,_)=>{if(surface.Target is { } current&&button.IsEnabled)await current.Unlock(host);};
+        return surface;
     }
 
-    void Hide(){overlay?.Close();overlay=null;owner=0;}
-    public void Dispose(){disposed=true;follow.Stop();watcher.Dispose();host.WindowsChanged-=Render;Hide();}
+    void Hide(nint frame){if(surfaces.Remove(frame,out var surface))surface.Window.Close();}
+    public void Dispose(){
+        disposed=true;follow.Stop();settle.Stop();watcher.Dispose();
+        host.WindowsChanged-=Render;host.UnlockChanged-=Render;host.UnlockFinished-=Finished;
+        foreach(var key in surfaces.Keys.ToArray())Hide(key);
+    }
 }

@@ -30,7 +30,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     def post(self, request):
         self.posts.append(request)
 
-    async def test_two_sessions_keep_exact_windows_and_fence_document_switch(self):
+    async def test_two_sessions_keep_exact_windows_and_follow_document_switch(self):
         from autocad_context import binding_document
 
         other = {**self.frame, 'hwnd': 43, 'pid': 124}
@@ -50,7 +50,15 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(channel.target()[0], target['window'])
             self.assertIsNone(channel.target()[2])
         documents[43] = {**documents[43], 'switch_serial': 1}
-        self.assertEqual(channel.target()[2], 'DOCUMENT_CONFIRMATION_REQUIRED')
+        self.assertIsNone(channel.target()[2])
+        documents[43].update(id="new", switch_serial=2)
+        def reply(request):
+            self.posts.append(request)
+            atomic(channel.ipc / f"autocad_mcp_result_{request['request_id']}.json",
+                   dict(request_id=request["request_id"], ok=True))
+        for command in ("create-line", "drawing-info"):
+            self.assertTrue((await channel.dispatch(command, {}, reply, timeout=1))["ok"])
+            self.assertEqual(self.posts[-1]["toolkit_document"], "new")
         self.frames.remove(other)
         self.assertEqual(channel.target()[2], 'BINDING_DISCONNECTED')
 
@@ -94,6 +102,44 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['ok'])
         self.assertEqual(result['code'], 'RECOVERY_REQUIRED')
 
+    async def test_slow_open_extends_only_matching_load_and_never_reposts(self):
+        self.frame['product'] = 'AutoCAD'
+        self.channel.context = lambda f: dict(document=dict(self.doc), guard_protocol=4,
+                                              verified_drawing_open=1, phase='idle')
+        destination = self.root / 'slow.dwg'
+        destination.touch()
+        def post(request):
+            self.post(request)
+            key = request['request_id']
+            receipt = dict(request_id=key, document_id=self.doc['id'])
+            atomic(self.channel.ipc / f'toolkit-receipt-{key}.json', dict(receipt, phase='opening_document'))
+            time.sleep(.45)
+            self.doc.update(id='target', path=str(destination))
+            atomic(self.channel.ipc / f'toolkit-opened-{key}.json', dict(receipt, phase='opened_document', native_activation=True))
+        task = asyncio.create_task(self.channel.dispatch('drawing-open', {'path':str(destination)}, post,
+                                                         timeout=.35, open_timeout=2))
+        await asyncio.sleep(.4)
+        self.assertGreater(read(self.channel.pending)['toolkit_open_deadline'], time.time())
+        self.assertTrue((await task)['ok'])
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_unrelated_open_receipt_does_not_extend_deadline(self):
+        self.frame['product'] = 'AutoCAD'
+        self.channel.context = lambda f: dict(document=dict(self.doc), guard_protocol=4,
+                                              verified_drawing_open=1, phase='idle')
+        destination = self.root / 'slow.dwg'
+        destination.touch()
+        def post(request):
+            self.post(request)
+            key = request['request_id']
+            atomic(self.channel.ipc / f'toolkit-receipt-{key}.json',
+                   dict(request_id=key, document_id='other', phase='opening_document'))
+        result = await asyncio.wait_for(self.channel.dispatch('drawing-open', {'path':str(destination)}, post,
+                                                              timeout=.25, open_timeout=4), 2)
+        self.assertEqual(result['code'], 'RECOVERY_REQUIRED')
+        self.assertEqual(read(self.channel.pending)['toolkit_open_deadline'], 0)
+        self.assertEqual(len(self.posts), 1)
+
     async def test_full_open_waits_when_first_activation_observation_is_early(self):
         self.frame['product'] = 'AutoCAD'
         self.channel.context = lambda f: {
@@ -120,6 +166,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['ok'])
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(activation_calls, [(self.frame, 84, destination)])
+        self.assertEqual(result["opened_document"]["path"], str(destination))
+        self.assertEqual(result["opened_document"]["document"]["id"], "new-c01")
         self.assertFalse(self.channel.pending.exists())
 
     async def test_full_existing_open_waits_for_managed_activation_without_win32_fallback(self):
@@ -148,6 +196,26 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.posts), 1)
         self.assertGreater(self.posts[0]['toolkit_open_deadline'], self.posts[0]['ts'])
 
+    async def test_open_ack_does_not_require_replacing_phase_receipt(self):
+        self.frame["product"] = "AutoCAD"
+        self.channel.context = lambda f: dict(document=dict(self.doc), guard_protocol=4,
+                                              verified_drawing_open=1, phase="idle")
+        destination = self.root / "R6.dwg"
+        destination.touch()
+
+        def post(request):
+            key = request["request_id"]
+            common = dict(request_id=key, document_id=self.doc["id"])
+            atomic(self.channel.ipc / f"toolkit-receipt-{key}.json", dict(common, phase="opening_document"))
+            atomic(self.channel.ipc / f"toolkit-opened-{key}.json",
+                   dict(common, phase="opened_document", document_hwnd=84, native_activation=True))
+            time.sleep(.16)
+            self.doc.update(id="r6", path=str(destination))
+
+        result = await self.channel.dispatch("drawing-open", {"path":str(destination)}, post, timeout=1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["opened_document"]["document"]["id"], "r6")
+
     async def test_full_open_never_accepts_same_filename_in_another_directory(self):
         self.frame['product'] = 'AutoCAD'
         self.channel.context = lambda f: {
@@ -170,7 +238,19 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['code'], 'RECOVERY_REQUIRED')
         self.assertEqual(len(self.posts), 1)
 
+    async def test_start_tab_ignores_previous_document_and_does_not_dispatch(self):
+        for tab in ("開始", "开始", "Start"):
+            self.frame["title"] = f"[MCP Toolkit: AutoCAD 01] Autodesk AutoCAD - [{tab}]"
+            state = self.channel.snapshot()
+            self.assertEqual(state["code"], "NO_DOCUMENT")
+            self.assertIsNone(state["current_document"])
+            self.assertFalse(state["write_available"])
+            result = await self.channel.dispatch("drawing-info", {}, self.post)
+            self.assertEqual(result["code"], "NO_DOCUMENT")
+        self.assertEqual(self.posts, [])
+
     async def test_lt_open_completes_after_native_document_activation(self):
+        self.doc.update(cmdactive=1, command="")
         self.frame['product'] = 'AutoCAD LT'
         self.channel.context = lambda f: dict(document=dict(self.doc), guard_protocol=4,
                                               lt_file_operations=1, phase='idle')
@@ -200,7 +280,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.post(request)
             atomic(marker, dict(request_id=request['request_id'], pid=self.frame['pid'], hwnd=self.frame['hwnd']))
             self.frames = []
-        result = await self.channel.dispatch('execute-lisp', {'code_file': 'private.lsp'}, close, timeout=.1)
+        result = await self.channel.dispatch('create-line', {}, close, timeout=.1)
         self.assertEqual(result['code'], 'RECOVERY_REQUIRED')
         self.assertFalse(list((self.root/'ipc').glob('autocad_mcp_cmd_*.json')))
         self.assertFalse(marker.exists())
@@ -339,17 +419,47 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.posts),1)
         finally:release.set()
 
+    async def test_rejection_after_timeout_retires_only_its_own_mail(self):
+        from autocad_channel import NotSent
+        release = threading.Event()
+        def blocked(request):
+            release.wait(3)
+            raise NotSent("CAD_BUSY", "preflight rejected")
+        try:
+            result = await self.channel.dispatch("create-circle", {}, blocked, timeout=.01)
+            self.assertEqual(result["code"], "RECOVERY_REQUIRED")
+            self.assertTrue(self.channel.recovery.exists())
+        finally:
+            release.set()
+        deadline = time.monotonic() + 3
+        while self.channel.recovery.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(.02)
+        self.assertFalse(self.channel.recovery.exists())
+        self.assertFalse(self.channel.pending.exists())
+        self.assertFalse(list(self.channel.ipc.glob("autocad_mcp_cmd_*.json")))
+
     async def test_notification_failure_preserves_uncertainty(self):
         def denied(request):raise OSError('PostMessage denied')
         with self.assertRaises(OSError):await self.channel.dispatch('create-circle',{},denied,.2)
         self.assertEqual(self.channel.state()['recovery']['stage'],'unknown')
         self.assertFalse(self.channel.state()['can_confirm'])
 
+    async def test_native_reply_failure_preserves_recovery_without_full_timeout(self):
+        def post(request):
+            key = request["request_id"]
+            atomic(self.channel.ipc / f"toolkit-receipt-{key}.json",
+                   dict(request_id=key, phase="result_write_failed"))
+        started = time.monotonic()
+        value = await self.channel.dispatch("create-line", {}, post, timeout=5)
+        self.assertEqual(value["code"], "NATIVE_RESULT_WRITE_FAILED")
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(self.channel.state()["recovery"]["reason"], "native_result_write_failed")
+
     async def test_native_unfinished_prompt_is_unknown_not_completed(self):
         def prompt(request):
             atomic(self.root/'ipc'/f"toolkit-receipt-{request['request_id']}.json",dict(request_id=request['request_id'],phase='waiting_input'))
         started=time.monotonic()
-        result=await self.channel.dispatch('execute-lisp',{},prompt,timeout=5)
+        result=await self.channel.dispatch('create-line',{},prompt,timeout=5)
         self.assertEqual(result['code'],'RECOVERY_REQUIRED')
         self.assertLess(time.monotonic()-started,1)
         self.assertEqual(self.channel.state()['recovery']['reason'],'native_waiting_for_input')
@@ -433,7 +543,9 @@ asyncio.run(channel.dispatch("create-circle",{},lambda r:time.sleep(60),60))
         self.frames=[{**self.frame,'pid':124,'processStart':time.time()-30}]
         state=self.channel.state()
         self.assertTrue(state['recovery']['closed_observed'])
-        self.assertFalse(state['can_confirm'])
+        self.assertTrue(state['can_confirm'])
+        self.assertIsNone(state['current_frame'])
+        self.assertEqual(state['recovery_mode'], 'closed')
 
     @unittest.skipUnless(os.name=='nt','Windows process object regression')
     async def test_terminated_cad_identity_is_dead_even_while_popen_retains_handle(self):

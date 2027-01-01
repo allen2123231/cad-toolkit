@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -26,7 +27,25 @@ def build_protected_dispatcher(source, engine, destination):
     text = Path(source).read_text(encoding="utf-8")
     start = text.index("\n(defun mcp-cmd-execute-lisp ")
     end = text.index("\n;; --- Drawing create implementation ---", start)
-    text = text[:start] + '\n(defun mcp-cmd-execute-lisp (params) (cons nil "OPERATION_NOT_ALLOWED"))\n' + text[end:]
+    evaluator = r"""
+(defun mcp-cmd-execute-lisp (params / source form reversed result)
+  (setq source (mcp-json-get-string params "toolkit_lisp_source"))
+  (cond
+    ((or (not source) (= source "") (> (strlen source) 262144))
+      (cons nil "INVALID_LISP_SOURCE"))
+    (T
+      (setq form (vl-catch-all-apply 'read
+        (list (strcat "(progn\n" source "\nMCP-TOOLKIT-END-OF-SOURCE)"))))
+      (if (and (not (vl-catch-all-error-p form)) (listp form) (eq (car form) 'PROGN)
+               (setq reversed (reverse form)) (eq (car reversed) 'MCP-TOOLKIT-END-OF-SOURCE))
+        (progn
+          (setq result (vl-catch-all-apply 'eval (list (reverse (cdr reversed)))))
+          (if (vl-catch-all-error-p result)
+            (cons nil (strcat "LISP error: " (vl-catch-all-error-message result)))
+            (cons T (strcat "\"" (mcp-escape-string (vl-princ-to-string result)) "\""))))
+        (cons nil "INVALID_LISP_SOURCE")))))
+"""
+    text = text[:start] + evaluator + text[end:]
     ipc = """(defun mcp-toolkit-ipc-directory (/ file value parent)
   (setq parent (getenv "LOCALAPPDATA"))
   (if (and parent (setq file (open (strcat parent "/McpToolkit.AutoCAD.ipc.txt") "r")))
@@ -67,6 +86,13 @@ def run_bundle_helper(setup, action):
     setup = Path(setup).resolve()
     if not setup.is_file():
         raise RuntimeError("找不到 Toolkit 安裝程式。請用安裝程式重新執行。")
+    if action.startswith("install:"):
+        verify = subprocess.run([str(setup), "--autocad-system-bundle=verify:" + action[8:]],
+                                creationflags=0x08000000, timeout=15)
+        if verify.returncode == 0:
+            return
+        if verify.returncode == 2:
+            raise RuntimeError("請先儲存並關閉 AutoCAD 和 AutoCAD LT，再重試。")
     shell = ctypes.WinDLL("shell32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     shell.ShellExecuteExW.argtypes = [ctypes.POINTER(ShellExecuteInfo)]

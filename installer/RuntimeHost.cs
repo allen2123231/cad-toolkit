@@ -46,7 +46,7 @@ public sealed class RuntimeHost : IDisposable
     readonly string? runtime;
     readonly Func<string,string[],Task<JsonElement>>? commandRunner;
     readonly bool monitoring;
-    readonly StatusWorker snapshotWorker,windowWorker;
+    readonly StatusWorker windowWorker;
     readonly Dictionary<string,StatusWorker> statusWorkers;
     readonly DispatcherTimer timer;
     readonly DispatcherTimer windowsTimer;
@@ -78,7 +78,7 @@ public sealed class RuntimeHost : IDisposable
             return info;
         }
         statusWorkers=monitors.Keys.ToDictionary(kind=>kind,_=>new StatusWorker(WorkerStart));
-        snapshotWorker=new StatusWorker(WorkerStart);windowWorker=new StatusWorker(WorkerStart);
+        windowWorker=new StatusWorker(WorkerStart);
         timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(10)};
         timer.Tick+=async(_,_)=>await Task.WhenAll(RefreshDue(),RefreshHistory());if(start)timer.Start();
         windowsTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};windowsTimer.Tick+=async(_,_)=>await RefreshWindows();if(start)windowsTimer.Start();
@@ -91,7 +91,7 @@ public sealed class RuntimeHost : IDisposable
     JsonElement LiveRow(JsonElement row){
         if(!ExperienceState.Flag(row,"installed"))return row;
         string kind=ExperienceState.Text(row,"id"),code=ExperienceState.Text(row,"code");string? liveCode=null;
-        if(kind=="autocad"&&WindowPanel.TryGetProperty("autocad_recovery",out var recovery)&&recovery.TryGetProperty("recovery",out var pending)&&pending.ValueKind==JsonValueKind.Object){
+        if(kind=="autocad" && (RecoveryTarget.Global(WindowPanel)!=null || Windows.Any(w=>RecoveryTarget.Local(w)!=null))){
             var interrupted=JsonNode.Parse(row.GetRawText())!.AsObject();interrupted["code"]="RECOVERY_REQUIRED";return JsonSerializer.SerializeToElement(interrupted);
         }
         if(!monitors.TryGetValue(kind,out var slot))return row;
@@ -101,7 +101,7 @@ public sealed class RuntimeHost : IDisposable
         else{
             var frames=Windows.Where(w=>ExperienceState.Text(w,"kind")==kind).ToArray();
             if(frames.Length==0){
-                var processes=ExperienceState.ProcessNames(kind).SelectMany(Process.GetProcessesByName).ToArray();bool background=processes.Length>0;foreach(var process in processes)process.Dispose();liveCode=background?"BACKGROUND_ONLY":"CAD_NOT_RUNNING";
+                liveCode=ExperienceState.Running(kind)?"BACKGROUND_ONLY":"CAD_NOT_RUNNING";
             }
             else if(code is "READY" or "BRIDGE_OBSERVED"){
                 var verified=row.TryGetProperty("verified_windows",out var proof)&&proof.ValueKind==JsonValueKind.Array?proof.EnumerateArray().Select(FrameKey).ToHashSet():new HashSet<string>();
@@ -117,7 +117,7 @@ public sealed class RuntimeHost : IDisposable
         var frames=windows.EnumerateArray().Where(w=>ExperienceState.Text(w,"kind")==kind);
         string signature=string.Join("|",frames.Select(w=>{
             if(kind=="rhino")return FrameKey(w)+"/"+ExperienceState.Text(w,"document_serial")+"/"+ExperienceState.Text(w,"document_epoch");
-            if(kind=="autocad")return FrameKey(w);
+            if(kind=="autocad")return FrameKey(w)+"/"+RecoveryTarget.Local(w)?.Request;
             string title=ExperienceState.Text(w,"title");
             int end=title.IndexOf("] ",StringComparison.Ordinal);
             if(title.StartsWith("[MCP Toolkit: ",StringComparison.Ordinal)&&end>=0)title=title[(end+2)..];
@@ -129,14 +129,20 @@ public sealed class RuntimeHost : IDisposable
         bool wasFresh=HasFreshWindows,changed=next.GetRawText()!=WindowPanel.GetRawText();
         foreach(var (kind,slot) in monitors){
             bool contextChanged=WindowContext(WindowPanel,kind)!=WindowContext(next,kind);
-            if(kind=="autocad"&&next.TryGetProperty("autocad_recovery",out var recovery)&&
-                ExperienceState.Text(recovery,"code")!="DESKTOP_BUSY_OTHER_CLIENT"){
-                string token=ExperienceState.Text(recovery,"target_token");
+            if(kind=="autocad"){
+                var recovery=WorkspaceData.Object(next,"autocad_recovery");
+                string token=ExperienceState.Text(recovery,"code")=="DESKTOP_BUSY_OTHER_CLIENT"?slot.DocumentToken:
+                    ExperienceState.Text(recovery,"target_token")+"/"+RecoveryTarget.Global(next)?.Request;
                 contextChanged|=slot.DocumentToken!=token;
                 slot.DocumentToken=token;
             }
             if(!contextChanged)continue;
             slot.Revision++;slot.Due=slot.Expires=DateTime.MinValue;slot.Failures=0;slot.Error=null;
+        }
+        if(unlockErrors.Count>0){
+            var active=WorkspaceData.Items(next,"windows").Select(RecoveryTarget.Local)
+                .Append(RecoveryTarget.Global(next)).OfType<RecoveryTarget>().Select(r=>r.Request).ToHashSet();
+            foreach(string key in unlockErrors.Keys.Where(k=>!active.Contains(k)).ToArray())unlockErrors.Remove(key);
         }
         WindowPanel=next.Clone();windowsChecked=true;windowCheckAt=Now;
         if(changed||!wasFresh){WindowsChanged?.Invoke();Changed?.Invoke();}
@@ -150,7 +156,51 @@ public sealed class RuntimeHost : IDisposable
         catch(Exception ex){windowsChecked=false;Message="視窗檢查："+ex.Message;Changed?.Invoke();}
         finally{checkingWindows=false;finished.TrySetResult(true);}
     }
-    public async Task WindowAction(string action,params string[] arguments){await Run(action,arguments);await RefreshWindows();}
+    public async Task WindowAction(string action,params string[] arguments){
+        var result=await Run(action,arguments);
+        if(result.ValueKind==JsonValueKind.Object&&result.TryGetProperty("ok",out var ok)&&ok.ValueKind==JsonValueKind.False)
+            throw new InvalidOperationException(ExperienceState.Text(result,"error",ExperienceState.Text(result,"message","操作未完成，請稍後重試。")));
+        // A poll started before this mutation cannot verify its result.
+        if(checkingWindows&&windowsFinished!=null)await windowsFinished.Task;
+        await RefreshWindows();
+    }
+    readonly HashSet<string> unlocking=new();
+    readonly Dictionary<string,string> unlockErrors=new();
+    internal event Action? UnlockChanged;
+    internal event Action<string,bool>? UnlockFinished;
+    internal bool Unlocking(string request)=>unlocking.Contains(request);
+    internal string UnlockError(string request)=>unlockErrors.GetValueOrDefault(request,"");
+    public async Task UnlockAutoCadRecovery(string? windowId=null,string? requestId=null,string? targetToken=null){
+        string key=requestId??"";
+        if(!unlocking.Add(key))return;
+        var args=new List<string>();
+        if(!string.IsNullOrEmpty(windowId))args.AddRange(["--window-id",windowId]);
+        if(!string.IsNullOrEmpty(requestId))args.AddRange(["--request-id",requestId]);
+        if(!string.IsNullOrEmpty(targetToken))args.AddRange(["--target-token",targetToken]);
+        unlockErrors.Remove(key);
+        try{
+            UnlockChanged?.Invoke();Changed?.Invoke();
+            await WindowAction("unlock-autocad-recovery",args.ToArray());
+        }catch(Exception ex){unlockErrors[key]=ex.Message;}
+        finally{
+            unlocking.Remove(key);
+            UnlockFinished?.Invoke(key,!unlockErrors.ContainsKey(key));
+            UnlockChanged?.Invoke();Changed?.Invoke();
+        }
+    }
+    public async Task ConfigureClients(string[] clients){
+        if(clients.Length==0)throw new InvalidOperationException("請至少選擇一個 AI 平台。");
+        await activationGate.WaitAsync(stop.Token);
+        try{
+            var installed=InstalledRows.Select(row=>ExperienceState.Text(row,"id")).ToArray();
+            await Task.Run(async()=>{
+                string[] components=UpdateController.Components(Root).Concat(installed)
+                    .Where(ExperienceState.Names.ContainsKey).Distinct().ToArray();
+                if(components.Length==0)throw new InvalidOperationException("請先安裝一個 MCP 元件。");
+                await new ToolkitService(Root){Token=stop.Token}.Engine("configure_plugin",components,clients:clients);
+            });
+        }finally{activationGate.Release();}
+    }
     public bool Connected=>Rows.Any(r=>ExperienceState.Text(r,"code")=="READY");
     public async Task<string> OpenCad(string kind,string? product=null) {
         var args=product==null?new[]{"--kind",kind}:new[]{"--kind",kind,"--product",product};
@@ -171,7 +221,7 @@ public sealed class RuntimeHost : IDisposable
     public async Task<JsonElement> Run(string action,params string[] arguments) {
         if(commandRunner!=null)return await commandRunner(action,arguments);
         if(action is "windows" or "snapshot" or "history" or "status"){
-            var worker=action=="status"?statusWorkers[arguments[0]]:action=="windows"?windowWorker:snapshotWorker;
+            var worker=action=="status"?statusWorkers[arguments[0]]:windowWorker;
             return await worker.Run(action,arguments,stop.Token);
         }
         string python=Python()??throw new InvalidOperationException("請先完成 MCP 元件安裝，程式會自動準備所需環境。");
@@ -252,7 +302,7 @@ public sealed class RuntimeHost : IDisposable
                         await service.Engine("activate",[kind]);
                         var activated=await Run("status",kind,mode);
                         if(!stop.IsCancellationRequested&&revision==slot.Revision)SaveRow(kind,activated,slot);
-                        Message=ExperienceState.Names[kind]+" 已啟用，請在 Codex 開啟新對話。";
+                        Message=ExperienceState.Names[kind]+" 已啟用，請在 AI 平台開啟新對話。";
                     }
                 }catch(Exception) when(!stop.IsCancellationRequested){
                     Message=ExperienceState.Names[kind]+" 等待完成連線，可從 MCP 管理頁修復。";
@@ -312,6 +362,6 @@ public sealed class RuntimeHost : IDisposable
     public void Dispose(){
         timer.Stop();windowsTimer.Stop();Updates.Dispose();stop.Cancel();
         foreach(var worker in statusWorkers.Values)worker.Dispose();
-        snapshotWorker.Dispose();windowWorker.Dispose();stop.Dispose();
+        windowWorker.Dispose();stop.Dispose();
     }
 }

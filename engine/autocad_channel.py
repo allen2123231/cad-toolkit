@@ -15,7 +15,19 @@ import queue
 import threading
 import time
 import uuid
+import cad_dialog
 from autocad_access import READ_COMMANDS
+from autocad_context import on_start_tab
+
+
+def window_enabled(frame):
+    """Check the owner directly while the native document context may be stale."""
+    if os.name != "nt":
+        return True
+    import window_scan
+    user, _ = window_scan.api()
+    hwnd = int(frame["hwnd"])
+    return not user.IsWindow(hwnd) or bool(user.IsWindowEnabled(hwnd))
 
 
 class BindingDisconnected(ValueError):
@@ -91,14 +103,16 @@ def identity(frame):
 
 def failed(code):
     messages = {
-        'RECOVERY_REQUIRED':'上一批指令結果待確認。請在 Toolkit「中斷恢復」按「檢查並恢復連線」，檢查圖面並確認後重新提出新操作。此次要求未排入執行，也不會自動重送上一批。',
+        'RECOVERY_REQUIRED':'請用 get_recovery_state 和唯讀工具核對上一筆指令，再用 unlock_recovery(request_id=...) 隔離並解除暫停。此次要求未排入執行，勿重送舊指令。',
         'CAD_CLOSED':'AutoCAD／LT 已關閉。可使用 open_application 重新開啟；未傳送繪圖指令。',
         'BINDING_DISCONNECTED':'這個對話綁定的 AutoCAD／LT 視窗已關閉或解除連線。此次要求未執行。要繼續請明確要求重新選窗。',
-        'SELECT_TARGET':'請使用 request_window_binding 在 Toolkit 選擇 AutoCAD／LT 視窗。',
-        'DOCUMENT_CONFIRMATION_REQUIRED':'目前圖面已切換。請在 Toolkit 確認新圖面，再重新提出操作。',
+        'SELECT_TARGET':'請比對 list_windows 的圖檔，再用 request_window_binding(window_name=...) 指定 AutoCAD／LT 視窗。',
+        'TARGET_DOCUMENT_CHANGED_NOT_EXECUTED':'傳送期間圖面已切換，這次指令未執行。',
         'CAD_BUSY':'AutoCAD／LT 正忙碌或有對話框。此次操作未傳送，請完成後重新提出。',
+        'NO_DOCUMENT':'請在 AutoCAD／LT 開啟或新增圖面，再重新檢查連線。',
         'BRIDGE_UPDATE_REQUIRED':'AutoCAD／LT 外掛需要更新。請在 Toolkit 修復並儲存、重新開啟軟體，不需要輸入載入指令。',
         'DESKTOP_BUSY_OTHER_CLIENT':'另一個要求正在使用 AutoCAD 通道。此次要求未排入執行，稍後請重新提出。',
+        'NATIVE_RESULT_WRITE_FAILED':'AutoCAD 未能寫出完整回覆。請檢查目前圖面並確認恢復；指令不會重送。',
         'READ_FAILED':'唯讀查詢未完成，沒有解除修改暫停，也沒有重送操作。',
         'DRAWING_PATH_INVALID':'請指定完整的 DWG 檔案路徑。',
         'DRAWING_FILE_NOT_FOUND':'找不到要開啟的 DWG，未傳送指令。',
@@ -112,15 +126,35 @@ def failed(code):
     return dict(ok=False, code=code, error=code+': '+messages.get(code, code), retry_automatically=False)
 
 
+def legacy_barrier(base, frame):
+    """Unknown legacy mail blocks writes. Identified interrupted mail belongs to its own frame."""
+    record = read(base / "toolkit-recovery.json")
+    pending = read(base / "pcad-pending.json")
+    if pending is not None and (not record or pending.get("request_id") != record.get("request_id")):
+        return True
+    return bool(record and (not record.get("frame") or identity(record["frame"]) == identity(frame)))
+
+
 class Channel:
     def __init__(self, root, frames, context, alive=None, activate_document=None, binding=None):
         self.root=Path(root); self.ipc=self.root/'ipc'; self.frames=frames; self.context=context
         self.alive=alive or (lambda frame:any(identity(w)==frame for w in self.frames()))
         self.activate_document=activate_document
-        self.pending=self.ipc/'pcad-pending.json'; self.recovery=self.ipc/'toolkit-recovery.json'
+        self._set_directory(self.ipc)
         self.binding=binding
 
-    def target(self, check_document=True, recovery_frame=None):
+    def _set_directory(self, directory):
+        self.ipc = directory
+        self.pending=self.ipc/'pcad-pending.json'; self.recovery=self.ipc/'toolkit-recovery.json'
+
+    def route(self):
+        """Pin the directory before acquiring a lease. Never migrate in-flight mail."""
+        frame, context, _ = self.target()
+        if frame and (context or {}).get("window_ipc") == 1:
+            self._set_directory(self.root / "ipc" / ("window-" + str(int(frame["hwnd"]))))
+        return self
+
+    def target(self, recovery_frame=None):
         frames=[w for w in self.frames() if w.get('kind')=='autocad' and w.get('visible',True)]
         bound = None
         if self.binding:
@@ -133,25 +167,29 @@ class Channel:
         if not frames: return None, None, 'BINDING_DISCONNECTED' if bound else 'CAD_CLOSED'
         if len(frames)!=1: return None, None, 'SELECT_TARGET'
         frame=frames[0]
+        if on_start_tab(frame):
+            return frame, None, 'NO_DOCUMENT'
         try: context=self.context(frame)
         except (RuntimeError, ValueError, OSError): return frame, None, 'BRIDGE_UPDATE_REQUIRED'
         if (context.get('guard_protocol') not in (2,3,4) or not context.get('document',{}).get('id')
             or context.get('native_receiver_missing')):
             return frame, context, 'BRIDGE_UPDATE_REQUIRED'
-        if bound and check_document:
-            from autocad_context import binding_document
-            current = binding_document(context)
-            if any(current[k]!=bound[k] for k in ('document_serial','document_epoch')):
-                return frame, context, 'DOCUMENT_CONFIRMATION_REQUIRED'
         if context['document'].get('busy') or context.get('modal'):
             return frame, context, 'CAD_BUSY'
         return frame, context, None
 
     def recovery_target(self, record):
         original = (record or {}).get("frame")
-        if self.binding or not original or not self.alive(original):
+        if self.binding or not original:
             return self.target()
-        return self.target(recovery_frame=original)
+        original = identity(original)
+        if self.alive(original):
+            return self.target(recovery_frame=original)
+        frame, context, error = self.target()
+        # Never describe an unrelated live frame as the current drawing of the dead owner.
+        if frame and frame["hwnd"] != original["hwnd"]:
+            return None, None, "CAD_CLOSED"
+        return frame, context, error
 
     def _token(self, frame, context):
         if not frame or not context: return ''
@@ -175,9 +213,11 @@ class Channel:
         # Legacy metadata lacks a trustworthy target; require a subsequent restart.
         if 'frame' not in record:
             frames=[w for w in self.frames() if w.get('kind')=='autocad']
-            record['frame']=identity(frames[0]) if len(frames)==1 else None
+            record['frame']=pending.get('toolkit_frame') or (identity(frames[0]) if len(frames)==1 else None)
             record['legacy']=True
-            record['closed_observed']=not frames
+            record['closed_observed']=not frames and not record['frame']
+        if pending.get('toolkit_open_deadline') and read(self.pending, {}).get('request_id') == pending['request_id']:
+            atomic(self.pending, dict(pending, toolkit_open_deadline=0))
         atomic(self.recovery, record); self._journal(record)
         return record
 
@@ -188,6 +228,27 @@ class Channel:
         # failure. Keep evidence locally for diagnosis; never load it again.
         for path in (self.pending,self.ipc/f'autocad_mcp_cmd_{key}.json'):
             if path.exists(): access_ipc_file(os.replace, path, folder/path.name)
+
+    def _retire_late_rejection(self, key, exc):
+        """A slow preflight can prove NotSent after the caller has already timed out."""
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                with lease(self.ipc):
+                    record = read(self.recovery)
+                    if not record or record.get("request_id") != key:
+                        return
+                    if read(self.pending, {}).get("request_id", key) != key:
+                        return
+                    self._quarantine(record)
+                    record.update(stage="not_sent", finished_at=time.time(), **error_details(exc))
+                    self._journal(record)
+                    access_ipc_file(self.recovery.unlink, missing_ok=True)
+                    return
+            except RuntimeError as busy:
+                if str(busy) != "DESKTOP_BUSY_OTHER_CLIENT" or time.monotonic() >= deadline:
+                    return
+                time.sleep(.05)
 
     def _reconcile(self):
         record=read(self.recovery)
@@ -221,7 +282,7 @@ class Channel:
             result=read(self.ipc/f'autocad_mcp_result_{key}.json')
             record['completion_received']=bool(result and result.get('request_id')==key)
             if record.get('frame'):
-                dead=not self.alive(record['frame'])
+                dead=not self.alive(identity(record['frame']))
             else:
                 dead=not any(w.get('kind')=='autocad' for w in self.frames())
             if dead:
@@ -232,28 +293,46 @@ class Channel:
                     and lock.get('pid')==record['frame']['pid'] and lock.get('hwnd')==record['frame']['hwnd']):
                     access_ipc_file(lock_path.unlink, missing_ok=True)
                 # Do not move a different request if an obsolete client wrote it.
-                if pending and pending.get('request_id')==key: self._quarantine(record)
-            atomic(self.recovery,record)
+                if not pending or pending.get('request_id')==key: self._quarantine(record)
+            if read(self.recovery) != record:
+                atomic(self.recovery,record)
         return record
+
+    @staticmethod
+    def _recovery_busy(context):
+        # The low bit alone may remain in CommandEnded's passive snapshot.
+        # All other flags and named commands must still block the probe.
+        doc = context["document"]
+        return bool(doc.get("busy") or doc.get("command") or doc.get("cmdactive", 0) not in (0, 1))
 
     def _describe(self, record):
         frame,context,error=self.recovery_target(record)
         token=self._token(frame,context)
+        if record and re.fullmatch('[0-9a-f]{32}', record.get('request_id', '')):
+            from autocad_snapshot import image_path
+            path = image_path(self.root, record['request_id'])
+            if path.is_file():
+                record = dict(record, screenshot_path=str(path))
         proof=(record or {}).get('in_place_verified',{})
         revoked=read(self.ipc/('toolkit-revoked-'+self._id(record)+'.json'),{}) if record and proof else {}
         same_verified=bool(record and not error and (context or {}).get('guard_protocol')==4
+                           and not self._recovery_busy(context)
                            and proof.get('target_token')==token and revoked.get('request_id')==record['request_id']
                            and revoked.get('probe_id')==proof.get('probe_id'))
         reopened=bool(record and record.get('closed_observed') and not error and frame
                       and float(frame['processStart'])>float(record.get('ts',float('inf'))))
-        return dict(recovery=record,current_frame=identity(frame),current_document=(context or {}).get('document'),
+        closed = bool(record and record.get("closed_observed"))
+        if closed and not reopened:
+            frame, context, token, error = None, None, "", "CAD_CLOSED"
+        return dict(window_ipc=self.ipc != self.root / "ipc",
+                    recovery=record,current_frame=identity(frame),current_document=(context or {}).get('document'),
                     read_available=bool(not error and (context or {}).get('guard_protocol') in (3,4)),
                     write_available=bool(not error and not record),
-                    recovery_mode='in_place' if same_verified else 'reopened' if reopened else 'unverified',
+                    recovery_mode='in_place' if same_verified else 'reopened' if reopened else 'closed' if closed else 'unverified',
                     access_scope='toolkit_managed_only',
                     target_token=token,code=error or ('RECOVERY_REQUIRED' if record else 'READY'),
-                    can_confirm=bool(record and (same_verified or reopened)
-                                     and not self.pending.exists() and not list(self.ipc.glob('autocad_mcp_cmd_*.json'))))
+                    can_confirm=closed or bool(same_verified and not self.pending.exists()
+                                               and not list(self.ipc.glob('autocad_mcp_cmd_*.json'))))
 
     def snapshot(self):
         """Report passive state without taking the execution lease or reconciling orphan files."""
@@ -280,12 +359,17 @@ class Channel:
                             frame=pending.get('toolkit_frame'), ts=pending.get('ts'))
                 native=read(self.ipc/f'toolkit-receipt-{key}.json',{})
                 if native.get('request_id')==key:active={**active,'native_phase':native.get('phase')}
+                if re.fullmatch('[0-9a-f]{32}', key):
+                    from autocad_snapshot import image_path
+                    path = image_path(self.root, key)
+                    if path.is_file():
+                        active['screenshot_path'] = str(path)
             return dict(recovery=read(self.recovery),active=active,code=str(exc),can_confirm=False,target_token='')
 
     def confirm(self, request_id, target_token):
         with lease(self.ipc):
             state=self._state(); record=state['recovery']
-            if not record or record['request_id']!=request_id or not state['can_confirm'] or not target_token or state['target_token']!=target_token:
+            if not record or record['request_id']!=request_id or not state['can_confirm'] or state['target_token'] != (target_token or ''):
                 raise ValueError('請先按「檢查並恢復連線」或重新開啟 CAD，再檢查目前圖面。視窗或文件再次變更時需重新檢查。')
             record.update(stage='confirmed_no_replay',confirmed_at=time.time(),confirmed_target=state['current_frame'],confirmed_document=state['current_document'])
             self._journal(record)
@@ -300,6 +384,7 @@ class Channel:
                 if not record or record['request_id']!=request_id or error or state['target_token']!=target_token:
                     return failed(error or 'RECOVERY_TARGET_CHANGED')
                 if context.get('guard_protocol')!=4:return failed('BRIDGE_UPDATE_REQUIRED')
+                if self._recovery_busy(context):return failed('CAD_BUSY')
                 if (record.get('frame')!=identity(frame) or record.get('legacy')
                     or not record.get('document',{}).get('id')):
                     return failed('RECOVERY_TARGET_CHANGED')
@@ -347,7 +432,13 @@ class Channel:
             if str(exc)=='DESKTOP_BUSY_OTHER_CLIENT':return failed(str(exc))
             raise
 
-    async def dispatch(self, command, params, post, timeout=8):
+    async def dispatch(self, command, params, post, timeout=None, *, open_timeout=None):
+        if timeout is None:
+            timeout = (float(os.environ.get("AUTOCAD_MCP_IPC_LONG_TIMEOUT", "300")) if command == "execute-lisp"
+                       else float(os.environ.get("AUTOCAD_MCP_IPC_TIMEOUT", "45")))
+            if command == "drawing-open":
+                timeout = max(timeout, 45)
+                open_timeout = open_timeout or 300
         try:
             with lease(self.ipc):
                 recovery=self._reconcile()
@@ -355,6 +446,18 @@ class Channel:
                 if recovery and not readonly:return failed('RECOVERY_REQUIRED')
                 frame,context,error=self.target()
                 if error:return failed(error)
+                expected = self.root / "ipc"
+                if context.get("window_ipc") == 1:
+                    expected /= "window-" + str(int(frame["hwnd"]))
+                if self.ipc != expected:
+                    return failed("BRIDGE_UPDATE_REQUIRED")
+                if expected != self.root / "ipc" and not readonly:
+                    legacy = self.root / "ipc"
+                    if legacy_barrier(legacy, frame):
+                        return failed("RECOVERY_REQUIRED")
+                if command == "execute-lisp":
+                    if not (context.get("window_ipc") == 1 and context.get("window_execute_lisp") == 1):
+                        return failed("BRIDGE_UPDATE_REQUIRED")
                 if readonly:
                     if context.get('guard_protocol') not in (3,4):return failed('BRIDGE_UPDATE_REQUIRED')
                     # An earlier reader can die without its finally block. The
@@ -386,8 +489,13 @@ class Channel:
                              params={k:v for k,v in params.items() if v is not None},ts=record['ts'])
                 if verify_open:
                     request['toolkit_open_deadline']=time.time()+timeout
-                atomic(self.pending,request)
-                atomic(self.ipc/f'autocad_mcp_cmd_{key}.json',request)
+                try:
+                    atomic(self.pending,request)
+                    atomic(self.ipc/f'autocad_mcp_cmd_{key}.json',request)
+                except OSError:
+                    self._quarantine(record)
+                    raise
+                done = threading.Event()
                 try:
                     record['stage']='notifying';self._journal(record)
                     # COM SendCommand may itself block while CAD runs a command.
@@ -395,15 +503,52 @@ class Channel:
                     # independent of a wedged COM call. The mailbox is never resent.
                     notices=queue.Queue()
                     def notify():
-                        try:post(request)
-                        except BaseException as exc:notices.put(exc)
+                        try:
+                            post(request)
+                        except NotSent as exc:
+                            notices.put(exc)
+                            done.wait()
+                            if self.recovery.exists():
+                                self._retire_late_rejection(key, exc)
+                        except BaseException as exc:
+                            notices.put(exc)
                     threading.Thread(target=notify,daemon=True,name='cad-notify-'+key[:8]).start()
                     deadline=time.monotonic()+timeout
+                    snapshot_at = time.monotonic() + 15
+                    open_limit = deadline - timeout + max(timeout, open_timeout or timeout)
                     activation_requested=False
+                    last_open_observation = None
+                    dismissed_dialogs = []
+                    dialog_checks = 0
+                    next_dialog_check = 0
                     while True:
                         result_path=self.ipc/f'autocad_mcp_result_{key}.json'
                         result=read(result_path)
                         native=read(self.ipc/f'toolkit-receipt-{key}.json',{})
+                        if verify_open and native.get('phase') != 'result_write_failed':
+                            # Only extend a live, acknowledged load. Renew the native
+                            # activation lease too, without reposting the command.
+                            if (open_limit > deadline and native.get('request_id') == key
+                                and native.get('phase') == 'opening_document'
+                                and native.get('document_id') == request['toolkit_document']
+                                and time.monotonic() < deadline
+                                and time.time() < request['toolkit_open_deadline']):
+                                pending = read(self.pending, {})
+                                if pending == request:
+                                    deadline = open_limit
+                                    request = dict(request, toolkit_open_deadline=time.time() + deadline - time.monotonic())
+                                    atomic(self.pending, request)
+                            opened = read(self.ipc/f'toolkit-opened-{key}.json', {})
+                            if opened.get('request_id') == key:
+                                native = opened
+                            if (dialog_checks < 12 and next_dialog_check <= time.monotonic() < deadline
+                                    and not (result and result.get('request_id') == key and not result.get('ok'))
+                                    and not window_enabled(frame)):
+                                dialog_checks += 1
+                                next_dialog_check = time.monotonic() + .8
+                                dismissed = await asyncio.to_thread(cad_dialog.auto_dismiss_if_allowed, self.root, frame)
+                                if dismissed:
+                                    dismissed_dialogs.append(dismissed)
                         if verify_open and not (result and result.get('request_id')==key and not result.get('ok')):
                             # The native command can return to its originating document after Open.
                             # Wait for its native handle receipt before activating the
@@ -411,21 +556,46 @@ class Channel:
                             result=None
                             if (native.get('request_id')==key and native.get('phase')=='opened_document'
                                 and native.get('document_id')==context['document']['id']):
-                                live_frame,live_context,live_error=self.target(check_document=False)
+                                live_frame,live_context,live_error=self.target()
                                 if not live_error and identity(live_frame)==identity(frame):
                                     live_doc=live_context['document']
                                     if (live_doc['id']!=context['document']['id']
                                         and self._same_drawing_path(live_doc.get('path'),destination)):
-                                        result=dict(request_id=key,ok=True,payload='opened: '+str(destination))
+                                        # Open can briefly activate the target, then deliver
+                                        # additional document-switch events before settling.
+                                        observation = (live_doc["id"], live_doc.get("switch_serial"))
+                                        if observation == last_open_observation:
+                                            result=dict(request_id=key,ok=True,payload='opened: '+str(destination),
+                                                        opened_document=dict(frame=identity(live_frame), document=live_doc,
+                                                                             path=str(destination)))
+                                        last_open_observation = observation
                                     elif (not native.get('native_activation') and not activation_requested
                                           and live_context.get('phase')=='idle'
-                                          and not live_doc.get('cmdactive') and live_doc['id']==context['document']['id']):
+                                          and live_doc['id']==context['document']['id']
+                                          and not live_doc.get('command')
+                                          # CommandEnded can publish bit 1 before it clears.
+                                          # target() already checked native busy and modal state.
+                                          and live_doc.get('cmdactive', 0) in (0, 1)):
+                                        last_open_observation = None
                                         handle=native.get('document_hwnd')
                                         if type(handle) is int and handle>0 and self.activate_document:
                                             # Activation can settle after this Windows call returns. Dispatch
                                             # it once and wait for the same frame to report the exact DWG.
                                             activation_requested=self.activate_document(frame,handle,destination)
+                                    else:
+                                        last_open_observation = None
+                                else:
+                                    last_open_observation = None
+                        if ((result and result.get('request_id') == key
+                             and result.get('error') == 'NATIVE_RESULT_SERIALIZATION_FAILED')
+                                or (native.get('request_id') == key and native.get('phase') == 'result_write_failed')):
+                            self._unknown(request, 'native_result_write_failed')
+                            return failed('NATIVE_RESULT_WRITE_FAILED')
                         if result and result.get('request_id')==key:
+                            if result.get("ok") and dismissed_dialogs:
+                                # The session forwards only payload to CommandResult.
+                                result["dismissed_dialogs"] = dismissed_dialogs
+                                result["payload"] = dict(message=result["payload"], dismissed_dialogs=dismissed_dialogs)
                             record.update(stage='completed',finished_at=time.time(),ok=result.get('ok',False))
                             self._journal(record)
                             atomic(self.ipc/'pcad-receipts'/(key+'.json'),result)
@@ -434,7 +604,11 @@ class Channel:
                             access_ipc_file(result_path.unlink, missing_ok=True)
                             return result
                         if not notices.empty():raise notices.get_nowait()
-                        if native.get('request_id')==key and native.get('phase')=='waiting_input':
+                        waiting = native.get('request_id') == key and native.get('phase') == 'waiting_input'
+                        if snapshot_at is not None and (waiting or time.monotonic() >= min(snapshot_at, deadline)):
+                            snapshot_at = None
+                            self._capture_stall(frame, key)
+                        if waiting:
                             self._unknown(request,'native_waiting_for_input')
                             return failed('RECOVERY_REQUIRED')
                         if not self.alive(identity(frame)):
@@ -446,8 +620,8 @@ class Channel:
                         await asyncio.sleep(.1)
                 except NotSent as exc:
                     record.update(stage='not_sent',finished_at=time.time(),**error_details(exc))
-                    self._journal(record)
                     self._quarantine(record)
+                    self._journal(record)
                     return failed(exc.code)
                 except BaseException as exc:
                     # Includes cancellation/relay termination. OS death is handled
@@ -456,6 +630,8 @@ class Channel:
                     unknown.update(**error_details(exc));atomic(self.recovery,unknown);self._journal(unknown)
                     self._reconcile()
                     raise
+                finally:
+                    done.set()
         except RuntimeError as exc:
             if str(exc)=='DESKTOP_BUSY_OTHER_CLIENT':return failed(str(exc))
             raise
@@ -463,6 +639,16 @@ class Channel:
     @staticmethod
     def _same_drawing_path(actual, expected):
         return bool(actual) and os.path.normcase(os.path.normpath(actual))==os.path.normcase(os.fspath(expected))
+
+    def _capture_stall(self, frame, key):
+        if os.name != 'nt' or frame.get('product') not in ('AutoCAD', 'AutoCAD LT'):
+            return
+        try:
+            from autocad_snapshot import attempt
+            threading.Thread(target=attempt, args=(self.root, frame, key),
+                             daemon=True, name='cad-snapshot-' + key[:8]).start()
+        except (ImportError, RuntimeError):
+            pass  # A missing diagnostic must never interrupt a live CAD request.
 
     async def _read_dispatch(self,command,params,post,timeout,frame,context,access='read'):
         key=uuid.uuid4().hex
@@ -479,9 +665,13 @@ class Channel:
             except BaseException as exc:notices.put(exc)
         threading.Thread(target=notify,daemon=True,name='cad-read-'+key[:8]).start()
         deadline=time.monotonic()+timeout
+        snapshot_at = time.monotonic() + 15
         try:
             while True:
                 result=read(result_path)
+                if (not result and access == 'read' and time.monotonic() >= snapshot_at):
+                    snapshot_at = float('inf')
+                    self._capture_stall(frame, key)
                 if result and result.get('request_id')==key:
                     record.update(stage='completed',ok=result.get('ok',False));return result
                 if not notices.empty():raise notices.get_nowait()
@@ -499,7 +689,67 @@ class Channel:
             record['finished_at']=time.time();self._journal(record)
 
 
-def local_channel(root, binding=None):
+def recovery_channels(root):
+    """Return each mailbox with outstanding evidence, including closed windows."""
+    base = Path(root) / "ipc"
+    directories = [d for d in sorted(base.glob("window-*")) if d.name[7:].isdigit() and d.is_dir()]
+    for directory in [*directories, base]:
+        if ((directory / "toolkit-recovery.json").exists() or (directory / "pcad-pending.json").exists()
+                or next(directory.glob("autocad_mcp_cmd_*.json"), None)):
+            channel = local_channel(root, desktop=False)
+            channel._set_directory(directory)
+            yield channel
+
+
+def recovery_by_id(root, request_id):
+    for channel in recovery_channels(root):
+        if read(channel.recovery, {}).get("request_id") == request_id:
+            return channel
+    return None
+
+
+def recovery_directory(root, channel=None):
+    """Prefer the live mailbox. Never attach a closed window's unrelated DWG to it."""
+    base = Path(root) / "ipc"
+    if (base / "toolkit-recovery.json").exists() or (base / "pcad-pending.json").exists():
+        return base
+    entries = [entry for pattern in ("toolkit-recovery.json", "pcad-pending.json", "autocad_mcp_cmd_*.json")
+               for entry in sorted(base.glob("window-*/" + pattern))
+               if entry.parent.name[7:].isdigit() and entry.is_file()]
+    if not entries or channel is None:
+        return entries[0].parent if entries else None
+    frames = [f for f in channel.frames() if f.get("kind") == "autocad" and f.get("visible", True)]
+    live = {base / ("window-" + str(f["hwnd"])) for f in frames}
+    for entry in entries:
+        if entry.parent in live:
+            return entry.parent
+    if not frames:
+        return entries[0].parent
+    # Keep unknown/legacy records and the original file's reopening path protected.
+    # Only filter the desktop view. No records are moved, confirmed or replayed.
+    paths = []
+    for frame in frames:
+        try:
+            path = channel.context(frame)["document"].get("path")
+        except (KeyError, RuntimeError, ValueError, OSError):
+            path = None
+        if not path or not os.path.isabs(path):
+            return entries[0].parent
+        paths.append(os.path.normcase(os.path.normpath(path)))
+    for entry in entries:
+        record = read(entry, {})
+        original = record.get("frame")
+        path = (record.get("document") or {}).get("path")
+        if (not original or not path or not os.path.isabs(path)
+                or entry.parent.name != "window-" + str(original.get("hwnd"))
+                or not all(k in original for k in ("pid","processStart"))
+                or channel.alive(original)
+                or os.path.normcase(os.path.normpath(path)) in paths):
+            return entry.parent
+    return None
+
+
+def local_channel(root, binding=None, *, desktop=True):
     import window_scan
     from autocad_context import read_context
     from rhino_instances import process_start
@@ -542,4 +792,10 @@ def local_channel(root, binding=None):
             pass
         # Once sent, even a timeout can be followed by a late switch.
         return attempted
-    return Channel(root,lambda:window_scan.scan(include_hidden=True),context,alive,activate_document,binding)
+    channel = Channel(root,lambda:window_scan.scan(include_hidden=True),context,alive,activate_document,binding)
+    if binding is None and desktop:
+        directory = recovery_directory(root, channel)
+        if directory is not None:
+            channel._set_directory(directory)
+            return channel
+    return channel.route()

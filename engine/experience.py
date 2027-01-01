@@ -32,7 +32,7 @@ def outcome(component, status, enabled=False):
         if not document and not inventor_home:
             code, action = 'NO_DOCUMENT', '連線已建立。請在 CAD 開啟或新增一份文件，再重新檢查。'
         else:
-            code, action = ('READY', '到 Codex 新增對話，貼上唯讀檢查指令。') if enabled else ('NOT_ENABLED', '連線已通過。按「啟用這套工具」，再到 Codex 新增對話。')
+            code, action = ('READY', '到 AI 平台新增對話，貼上唯讀檢查指令。') if enabled else ('NOT_ENABLED', '連線已通過。等待自動啟用，再到 AI 平台新增對話。')
     return {**status, 'code': code, 'next_action': action, 'enabled': enabled,
             'ready': code == 'READY', 'checked_at': dt.datetime.now(dt.timezone.utc).isoformat()}
 
@@ -45,7 +45,7 @@ def friendly_error(error):
     if any(s in message.lower() for s in ('timeout', 'timed out', 'connection', 'network', 'urlopen')): return 'CONNECTION_FAILED', '連線沒有完成。請確認網路或 CAD 連線狀態後重試；詳細原因在「詳細資料」。'
     if '損毀' in message or 'SHA' in message: return 'CHECKSUM_FAILED', '檔案驗證失敗。請重新下載同一版本的安裝套件後重試。'
     if message.startswith('指令失敗'):
-        return 'COMPONENT_SETUP_FAILED', '元件設定未完成。請確認 Codex 已安裝、磁碟仍有空間，再按原本操作重試；技術原因保留在詳細資料。'
+        return 'COMPONENT_SETUP_FAILED', '元件設定未完成。請確認所選平台已安裝、磁碟仍有空間，再按原本操作重試；技術原因保留在詳細資料。'
     if '\n' not in message and len(message) < 180 and any('\u4e00' <= c <= '\u9fff' for c in message):
         return 'ACTION_REQUIRED', message
     return 'ACTION_REQUIRED', '作業未完成。請確認軟體已開啟且完成設定，再重試；仍失敗時展開詳細資料查看原因。'

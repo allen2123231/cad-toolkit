@@ -30,7 +30,7 @@
       "entrypoint": "rhinomcp.exe",
       "process": "Rhino.exe",
       "patch": "patches/rhino-window-binding.patch",
-      "patch_sha256": "78ff58c36114e9e2a31d4669078fe1c3d33aa0e0d31ad4c37ef368e0f8bf5661",
+      "patch_sha256": "02238a8c9f7e871742ca19527032a5355098d66913ec115ac9db9aed14917ee2",
       "build_plugin": true
     }
   }

@@ -22,7 +22,7 @@ public sealed class ComponentUninstallWindow : Window {
         body.Children.Add(Text("解除安裝 "+name+" MCP",23,true));
         body.Children.Add(Text("將移除這套 MCP 的 Toolkit 工具入口與自動連線外掛。其他 MCP、Toolkit、CAD 軟體及工作文件會保留。",13));
         body.Children.Add(Text("設定會先備份。共用的版本快取會保留，完整解除安裝 Toolkit 時再清除。",12,color:Muted));
-        body.Children.Add(Text("請先儲存並關閉 "+name+"。完成後請重新啟動 Codex，讓既有對話卸載舊工具。",12));
+        body.Children.Add(Text("請先儲存並關閉 "+name+"。完成後請重新啟動 AI 平台，讓既有對話卸載舊工具。",12));
         body.Children.Add(status);
         var actions=new WrapPanel{Margin=new Thickness(0,16,0,0)};actions.Children.Add(Button("取消",Close));remove=Button("確認解除安裝",async()=>await Remove(),true);actions.Children.Add(remove);body.Children.Add(actions);
         Closing+=(_,e)=>{if(busy)e.Cancel=true;};

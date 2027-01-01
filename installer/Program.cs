@@ -2,6 +2,15 @@ using System.Windows;
 namespace CadToolkit;
 public static class Program {
     [STAThread] public static void Main(string[] args) {
+        if(args.Length >= 2 && args[0] == "--cad-dialog"){
+            try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); }
+            catch(System.IO.IOException) {
+                // A redirected WinExe has a stdout pipe but no console code page.
+                Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardOutput(),new System.Text.UTF8Encoding(false)){AutoFlush=true});
+            }
+            Environment.ExitCode = CadDialogAutomation.Run(args[1..]);
+            return;
+        }
         const string bundleAction = "--autocad-system-bundle=";
         if(args.Length==1&&args[0].StartsWith(bundleAction,StringComparison.Ordinal)){
             Environment.ExitCode=AutoCadSystemBundle.Run(args[0][bundleAction.Length..]);return;
