@@ -18,10 +18,11 @@ import win32con
 import win32gui
 
 REPO = Path(__file__).resolve().parents[1]
-REPORT = REPO / "test-results/v072-dual-cad-20261203"
+VERSION = json.loads((REPO / "sources.json").read_text(encoding="utf-8"))["version"]
+REPORT = REPO / "test-results" / f"v{VERSION}-dual-cad"
 FIXTURE = REPO / "test-results/lt2027-beta-passive-20261130/LT-AB-C01.dwg"
 ROOT = Path(os.environ["LOCALAPPDATA"]) / "McpToolkit"
-ENGINE = ROOT / "desktop/0.7.2/engine"
+ENGINE = ROOT / "desktop" / VERSION / "engine"
 sys.path.insert(0, str(ENGINE))
 from probe import Client
 
@@ -273,7 +274,7 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--self-test", action="store_true", help="Validate chronological assertions without using CAD.")
     args.add_argument("--manifest", type=Path, default=REPORT / "full-open-recheck/package-manifest.json",
-                      help="Manifest of the installed v0.7.2 candidate to verify.")
+                      help="Manifest of the installed candidate to verify.")
     window_selection = args.add_mutually_exclusive_group()
     window_selection.add_argument("--two-full", action="store_true", help="Verify two separate AutoCAD full windows.")
     window_selection.add_argument("--full-window-id",
@@ -294,8 +295,8 @@ def main():
     print(folder, flush=True)
     try:
         expected = json.loads(options.manifest.read_text(encoding="utf-8-sig"))
-        ensure(expected["version"] == "0.7.2" and expected["setup"]["sha256"].upper() == log["exe_sha256"],
-               "Installed candidate differs from the recorded v0.7.2 build")
+        ensure(expected["version"] == VERSION and expected["setup"]["sha256"].upper() == log["exe_sha256"],
+               "Installed candidate differs from the recorded build")
         groups = {g["product"]: g["windows"] for g in cli("windows")["autocad_products"]}
         if options.two_full:
             rows = sorted(groups.get("AutoCAD", []), key=lambda frame: frame["pid"])
